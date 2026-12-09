@@ -60,7 +60,7 @@ learn the keys by heart. The letters follow the English command names:
 | `Alt g …` | **g**it: `g` panel, `c` commit all, `s` sync, `b` branch, `n` new branch, `d` diff, `l` blame |
 | `Alt d …` | **d**ebug: `d` panel, `r` run, `s` stop, `b` breakpoint, `w` watch, `a` attach |
 | `Alt j …` | **j**ump: `d` definition, `r` references, `s` symbol, `l` line |
-| `Alt c …` | **c**ode: `r` rename, `f` format, `a` quick actions, `e` next error |
+| `Alt c …` | **c**ode: `r` rename, `f` format, `a` quick actions, `x` refactor, `m`/`v` extract function/variable, `l` fix all, `e` next error |
 | `Alt f …` | **f**ile: `n` new, `o` open, `s` save as, `c` close all |
 | `Alt p …` | **p**roject: `o` open folder, `r` recent, `a` add folder, `f` open workspace file, `w` save workspace |
 | `Alt v …` | **v**iew: `m` minimap, `s` sticky scroll, `i` inlay hints, `l` CodeLens, `c` color theme, `t` light/dark, fold commands |
@@ -194,6 +194,17 @@ formatting, inlay hints and CodeLens:
 - **TypeScript/JavaScript, HTML, CSS, JSON**: `cd %APPDATA%\Wyven\servers` and
   `npm install typescript vscode-langservers-extracted` (needs Node.js).
 - **Markdown**: live preview next to the file (`Alt m`).
+
+**Refactoring.** Where the language server offers something for the line the cursor rests on,
+a 💡 appears at the left of the gutter: click it (or `Ctrl+.`) for quick fixes and refactorings.
+`Ctrl+Shift+R` (`Alt c x`) lists only refactorings for the cursor or selection, `Alt c u` source
+actions. Select code and press `Alt c m` to extract it into a function or method, `Alt c v` into
+a variable or constant; `Alt c l` fixes everything the server can fix by itself (`source.fixAll`,
+for example ESLint or Ruff), `Alt c o` organizes imports (Pyright included). `F2` renames: when the
+change reaches other files, or with `Shift+Enter` in the name field, the places are listed first
+(Enter applies all, Esc cancels). Changed files open as unsaved tabs, so `Ctrl+Z` undoes it.
+What is offered depends on the server: rust-analyzer, Roslyn and Pyright offer many refactorings;
+the TypeScript 7 server so far mainly quick fixes, rename and organize imports.
 
 ## Git
 

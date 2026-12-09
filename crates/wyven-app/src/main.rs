@@ -625,6 +625,10 @@ struct State {
     plugins: plugins::Plugins,
     /// Organize usings in two steps (C#): 1 = remove unused, 2 = sort.
     organize_step: Option<u8>,
+    /// The cursor's (file, version, line) waiting to ask for the lightbulb, and since when.
+    bulb_wait: Option<((PathBuf, u64, usize), Instant)>,
+    /// The (file, version, line) last asked about.
+    bulb_asked: Option<(PathBuf, u64, usize)>,
     /// Zen mode: only the text, fullscreen; and when Esc was last pressed (twice leaves).
     zen: bool,
     last_escape: Option<Instant>,
@@ -1281,6 +1285,9 @@ fn server_of<'a>(
     tab.lsp_kind().and_then(|k| servers.get_mut(&k))
 }
 
+/// How long the cursor rests on a line before its lightbulb is asked for.
+const BULB_DELAY: Duration = Duration::from_millis(350);
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -1437,6 +1444,8 @@ impl State {
             theme_anchor: None,
             plugins: plugins::Plugins::new(),
             organize_step: None,
+            bulb_wait: None,
+            bulb_asked: None,
             zen: false,
             last_escape: None,
             split: None,
@@ -2017,6 +2026,7 @@ impl State {
                 .separator()
                 .item("Rename Symbol …", "F2", C::Run(K::Rename))
                 .item("Quick Actions …", "Ctrl+.", C::Run(K::QuickActions))
+                .item("Refactor …", "Ctrl+Shift+R", C::Run(K::Refactor))
                 .item("Format Document", "Ctrl+K Ctrl+D", C::Run(K::Format))
                 .separator();
         }
@@ -4449,7 +4459,18 @@ impl State {
                     _ => self.show_locations(locs, "implementation"),
                 },
                 lsp::Event::OrganizeActions(actions) => self.organize_actions(actions),
-                lsp::Event::CodeActions(actions) => self.show_actions("Quick actions (digit or Enter, Esc)", actions),
+                lsp::Event::CodeActions { actions, purpose } => match purpose {
+                    lsp::ActionPurpose::Menu(title) => self.show_actions(&title, actions),
+                    lsp::ActionPurpose::Kind { kind, words, what } => self.run_kind_action(actions, &kind, &words, &what),
+                    lsp::ActionPurpose::Lightbulb { path, line, version } => {
+                        if let Some(i) = self.tab_for(&path)
+                            && self.tabs[i].doc.version() == version
+                        {
+                            self.tabs[i].set_lightbulb((!actions.is_empty()).then_some(line));
+                        }
+                    }
+                },
+                lsp::Event::Rename { edit, new_name, preview } => self.rename_ready(edit, &new_name, preview),
                 lsp::Event::AutoImport { edit, what } => self.apply_auto_import(&edit, &what),
                 lsp::Event::NoAutoImport(path) => {
                     self.auto_import_wait = None;
@@ -4965,6 +4986,9 @@ impl State {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
         }
+        if let Some(t) = self.lightbulb_tick(now) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
         if let Some((since, x, y)) = self.hover_rest {
             let due = since + HOVER_DELAY;
             if now >= due {
@@ -5011,7 +5035,7 @@ impl State {
     /// F2: asks for the new name of the symbol under the cursor.
     fn start_rename(&mut self) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Rename needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Rename needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -5035,13 +5059,14 @@ impl State {
         }
         let name = rope.slice(start..end).to_string();
         let fs = self.renderer.font_system();
-        let prompt = menu::Prompt::new(fs, self.ui_font, &format!("Rename “{name}” to … (Enter / Esc)"), &name);
+        let prompt = menu::Prompt::new(fs, self.ui_font, &format!("Rename “{name}” to … (Enter, Shift+Enter: preview first, Esc)"), &name);
         self.overlay = Overlay::Rename { prompt, pos: start };
     }
 
     fn rename_key(&mut self, event: &KeyEvent, key: &Key) {
         let mods = self.modifiers;
         let ctrl = mods.control_key() && !mods.alt_key();
+        let preview = mods.shift_key();
         let Overlay::Rename { prompt, pos } = &mut self.overlay else { return };
         match key {
             Key::Named(NamedKey::Escape) => self.overlay = Overlay::None,
@@ -5049,7 +5074,7 @@ impl State {
                 let (name, pos) = (prompt.text.trim().to_string(), *pos);
                 self.overlay = Overlay::None;
                 let valid = !name.is_empty()
-                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '@');
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '@' || c == '$');
                 if !valid {
                     self.show("Invalid name");
                     return;
@@ -5057,7 +5082,7 @@ impl State {
                 self.lsp_sync_active();
                 let ed = &self.tabs[self.active];
                 if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
-                    server.rename(path, ed.doc.text(), pos, &name);
+                    server.rename(path, ed.doc.text(), pos, &name, preview);
                 }
             }
             Key::Named(NamedKey::Backspace) => prompt.backspace(ctrl),
@@ -5100,8 +5125,13 @@ impl State {
 
     /// Strg+.: asks the server what can be done at the cursor or selection.
     fn request_quick_actions(&mut self) {
+        self.request_code_actions(&[], lsp::ActionPurpose::Menu("Quick actions (digit or Enter, Esc)".into()));
+    }
+
+    /// Code actions of some kinds (`only`, empty: all) at the cursor or selection.
+    fn request_code_actions(&mut self, only: &[&str], purpose: lsp::ActionPurpose) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Quick actions need a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Code actions need a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -5119,8 +5149,108 @@ impl State {
             .map(|d| d.raw.clone())
             .collect();
         if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
-            server.code_actions(path, ed.doc.text(), start, end, diagnostics);
+            server.code_actions(path, ed.doc.text(), (start, end), diagnostics, only, purpose);
         }
+    }
+
+    /// A refactoring of one kind (extract function, fix all): run right away when it is the only
+    /// one (or the preferred one), else picked from a list.
+    fn request_kind_action(&mut self, kind: &str, words: &[&str], what: &str) {
+        let purpose = lsp::ActionPurpose::Kind { kind: kind.into(), words: words.iter().map(|w| w.to_string()).collect(), what: what.into() };
+        self.request_code_actions(&[kind], purpose);
+    }
+
+    fn run_kind_action(&mut self, actions: Vec<wyven_lsp::Value>, kind: &str, words: &[String], what: &str) {
+        let fits = lsp::pick_kind_actions(actions, kind, words);
+        match fits.len() {
+            0 => {
+                let hint = if kind.starts_with("refactor") { ": select the code first" } else { "" };
+                self.show(format!("No “{what}” possible here{hint}"));
+            }
+            1 => self.run_action(fits.into_iter().next().unwrap_or_default()),
+            _ => match fits.iter().position(|a| a["isPreferred"].as_bool() == Some(true)) {
+                Some(i) => self.run_action(fits[i].clone()),
+                None => self.show_actions(&format!("{what} (digit or Enter, Esc)"), fits),
+            },
+        }
+    }
+
+    /// The cursor's line, to ask whether it gets a lightbulb.
+    fn bulb_key(&self) -> Option<(PathBuf, u64, usize)> {
+        let ed = self.editor();
+        if self.diff.is_some() || ed.lsp_kind().is_none() || !self.lsp_ready() || !matches!(self.overlay, Overlay::None) {
+            return None;
+        }
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        Some((ed.doc.path()?.to_path_buf(), ed.doc.version(), line))
+    }
+
+    /// After the cursor rested on a line: asks for its quick fixes and refactorings.
+    fn lightbulb_tick(&mut self, now: Instant) -> Option<Instant> {
+        let key = self.bulb_key()?;
+        if self.bulb_asked.as_ref() == Some(&key) {
+            return None;
+        }
+        let since = match &self.bulb_wait {
+            Some((k, since)) if *k == key => *since,
+            _ => {
+                self.bulb_wait = Some((key, now));
+                return Some(now + BULB_DELAY);
+            }
+        };
+        if now < since + BULB_DELAY {
+            return Some(since + BULB_DELAY);
+        }
+        self.bulb_wait = None;
+        self.bulb_asked = Some(key.clone());
+        let (path, version, line) = key;
+        self.request_code_actions(&["quickfix", "refactor"], lsp::ActionPurpose::Lightbulb { path, line, version });
+        None
+    }
+
+    /// The changes of a rename: applied right away, or first listed when they reach other
+    /// files (or Shift+Enter asked for it).
+    fn rename_ready(&mut self, edit: wyven_lsp::Value, new_name: &str, preview: bool) {
+        let what = format!("Renamed to “{new_name}”");
+        let (files, _) = lsp::parse_workspace_edit(&edit);
+        let ops = lsp::file_operations(&edit);
+        let here = self.editor().doc.path().map(|p| p.to_string_lossy().to_lowercase());
+        let elsewhere = !ops.is_empty() || files.iter().any(|(p, _)| Some(p.to_string_lossy().to_lowercase()) != here);
+        if !preview && !elsewhere {
+            self.apply_workspace_edit(&edit, &what);
+            return;
+        }
+        let count: usize = files.iter().map(|(_, e)| e.len()).sum();
+        let apply = wyven_lsp::json!({ "wyven_apply": edit, "what": what });
+        let mut items = vec![(
+            format!("✓ Apply: {count} change{} in {} file{}", if count == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }),
+            apply.clone(),
+        )];
+        for op in &ops {
+            let label = match op {
+                lsp::FileOp::Create(p) => format!("+ new file {}", file_name(p)),
+                lsp::FileOp::Rename(a, b) => format!("→ file {} becomes {}", file_name(a), file_name(b)),
+            };
+            items.push((label, apply.clone()));
+        }
+        'files: for (path, edits) in &files {
+            let text = match self.tab_for(path) {
+                Some(i) => self.tabs[i].doc.text().to_string(),
+                None => std::fs::read_to_string(path).unwrap_or_default(),
+            };
+            for (start, _, _) in edits {
+                if items.len() > 300 {
+                    items.push(("…".into(), apply.clone()));
+                    break 'files;
+                }
+                let line = start["line"].as_u64().unwrap_or(0) as usize;
+                let code = text.lines().nth(line).unwrap_or("").trim();
+                items.push((format!("{}:{}   {code}", file_name(path), line + 1), apply.clone()));
+            }
+        }
+        let fs = self.renderer.font_system();
+        let title = format!("Rename to “{new_name}”: Enter applies all, Esc cancels");
+        self.overlay = Overlay::Menu(menu::Menu::new(fs, self.ui_font, &title, items));
     }
 
     fn show_actions(&mut self, title: &str, actions: Vec<wyven_lsp::Value>) {
@@ -5139,19 +5269,32 @@ impl State {
     /// Runs a picked quick action: nested ones open a sub-list, others are resolved and applied.
     fn run_action(&mut self, action: wyven_lsp::Value) {
         self.overlay = Overlay::None;
-        let nested = action["data"]["NestedCodeActions"].as_array().cloned().unwrap_or_default();
-        if !nested.is_empty() {
-            let title = action["title"].as_str().unwrap_or("").to_string();
-            self.show_actions(&title, nested);
+        // A previewed rename.
+        if let Some(edit) = action.get("wyven_apply") {
+            let what = action["what"].as_str().unwrap_or("Applied").to_string();
+            self.apply_workspace_edit(edit, &what);
             return;
         }
-        if action["edit"].is_object() && action.get("data").is_none() {
-            let what = action["title"].as_str().unwrap_or("Quick action").to_string();
-            self.apply_workspace_edit(&action["edit"], &what);
-            return;
-        }
-        if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
-            server.resolve_action(action);
+        let title = action["title"].as_str().unwrap_or("Quick action").to_string();
+        match lsp::action_step(&action) {
+            lsp::ActionStep::Nested(list) => self.show_actions(&title, list),
+            lsp::ActionStep::Apply(edit, command) => {
+                self.apply_workspace_edit(&edit, &title);
+                if let (Some(command), Some(server)) = (command, server_of(&mut self.servers, &self.tabs[self.active])) {
+                    server.execute_command(&command);
+                }
+            }
+            lsp::ActionStep::Execute(command) => {
+                // The server does the work and sends the changes back.
+                if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
+                    server.execute_command(&command);
+                }
+            }
+            lsp::ActionStep::Resolve => {
+                if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
+                    server.resolve_action(action);
+                }
+            }
         }
     }
 
@@ -5206,6 +5349,29 @@ impl State {
     /// not open are opened in background tabs and stay unsaved, so everything can be reviewed
     /// and undone.
     fn apply_workspace_edit(&mut self, edit: &wyven_lsp::Value, what: &str) {
+        for op in lsp::file_operations(edit) {
+            let done = match &op {
+                lsp::FileOp::Create(p) if p.exists() => Ok(()),
+                lsp::FileOp::Create(p) => p
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::write(p, ""))
+                    .map_err(|e| e.to_string()),
+                lsp::FileOp::Rename(from, to) if from.parent() == to.parent() => {
+                    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.rename_on_disk(from, &name).map(|_| ())
+                }
+                lsp::FileOp::Rename(from, to) => to
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::rename(from, to))
+                    .map_err(|e| e.to_string()),
+            };
+            if let Err(e) = done {
+                self.show(format!("{what}: {e}"));
+                return;
+            }
+        }
         let (per_file, mut skipped) = lsp::parse_workspace_edit(edit);
         let (mut files, mut count, mut others) = (0, 0, 0);
         for (path, edits) in per_file {
@@ -7870,7 +8036,7 @@ impl State {
     fn request_organize(&mut self, step: u8) {
         self.organize_step = None;
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Organizing usings needs a language server (C#, TypeScript).");
+            self.show("Organizing imports needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -7878,6 +8044,13 @@ impl State {
             return;
         }
         self.lsp_sync_active();
+        let ed = &self.tabs[self.active];
+        if let (Some(kind), Some(path)) = (ed.lsp_kind(), ed.doc.path())
+            && let Some(command) = lsp::organize_imports_command(kind, path)
+        {
+            self.run_action(command);
+            return;
+        }
         let ed = &self.tabs[self.active];
         let rope = ed.doc.text();
         let range = if ed.lsp_kind() == Some(lsp::ServerKind::CSharp) {
@@ -7921,7 +8094,7 @@ impl State {
 
     fn request_references(&mut self, pos: usize) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Find references needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Find references needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -8234,6 +8407,26 @@ impl State {
             Command::QuickActions => {
                 follow_cursor = false;
                 self.request_quick_actions();
+            }
+            Command::Refactor => {
+                follow_cursor = false;
+                self.request_code_actions(&["refactor"], lsp::ActionPurpose::Menu("Refactor (digit or Enter, Esc)".into()));
+            }
+            Command::SourceAction => {
+                follow_cursor = false;
+                self.request_code_actions(&["source"], lsp::ActionPurpose::Menu("Source action (digit or Enter, Esc)".into()));
+            }
+            Command::ExtractFunction => {
+                follow_cursor = false;
+                self.request_kind_action("refactor.extract", &["function", "method"], "Extract function");
+            }
+            Command::ExtractVariable => {
+                follow_cursor = false;
+                self.request_kind_action("refactor.extract", &["variable", "constant", "local"], "Extract variable");
+            }
+            Command::FixAll => {
+                follow_cursor = false;
+                self.request_kind_action("source.fixAll", &[], "Fix all");
             }
             Command::AiNow => {}
             Command::NextProblem => {
@@ -8733,6 +8926,13 @@ impl State {
         {
             self.open_git_peek(line);
             self.focus = Focus::Editor;
+            return;
+        }
+        if self.diff.is_none()
+            && self.editor().lightbulb_at(x, y).is_some()
+        {
+            self.focus = Focus::Editor;
+            self.request_quick_actions();
             return;
         }
         if self.diff.is_none()

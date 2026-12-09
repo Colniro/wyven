@@ -437,6 +437,8 @@ pub struct EditorView {
     /// Merge conflicts in the text (`<<<<<<<` … `>>>>>>>`) and the version they were read at.
     conflicts: Vec<crate::merge::Conflict>,
     conflicts_version: Option<u64>,
+    /// Line where the language server offers code actions (shown while the cursor is on it).
+    lightbulb: Option<usize>,
     /// Brackets colored by nesting depth.
     pub bracket_colors: bool,
     /// Thin lines at each indentation level.
@@ -631,6 +633,7 @@ impl EditorView {
             show_code_lens: false,
             conflicts: Vec::new(),
             conflicts_version: None,
+            lightbulb: None,
             bracket_colors: true,
             indent_guides: true,
             color_preview: true,
@@ -1139,6 +1142,8 @@ impl EditorView {
 
     /// Call after every command that may have changed the text.
     pub fn after_edit(&mut self) {
+        // Asked again for the changed text.
+        self.set_lightbulb(None);
         let edits = self.doc.take_edits();
         self.shift_folds(&edits);
         self.shift_breakpoints(&edits);
@@ -1678,6 +1683,29 @@ impl EditorView {
         }
         let row = map.row(line)?;
         Some(self.area.y + (row + 1 + map.wrap_rows(line)) as f32 * self.font.line_h)
+    }
+
+    /// Shows (or hides) the lightbulb on `line`.
+    pub fn set_lightbulb(&mut self, line: Option<usize>) {
+        if self.lightbulb != line {
+            self.lightbulb = line;
+            self.marks_gen += 1;
+        }
+    }
+
+    /// The line whose visible lightbulb is at (x, y).
+    pub fn lightbulb_at(&self, x: f32, y: f32) -> Option<usize> {
+        let line = self.lightbulb?;
+        let a = self.area;
+        let cursor_line = self.doc.text().char_to_line(self.doc.selection().primary().head);
+        if line != cursor_line || x < a.x || x >= a.x + self.font.cell_w * 2.0 || y < a.y + self.sticky_h() || y >= a.y + a.h {
+            return None;
+        }
+        let row = ((y - a.y) / self.font.line_h) as usize;
+        match self.row_map().at(row)? {
+            (l, RowKind::Text) if l == line && !self.breakpoints.contains(&l) && self.debug_line != Some(l) => Some(l),
+            _ => None,
+        }
     }
 
     pub fn line_number_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -2237,6 +2265,8 @@ impl EditorView {
                 ("\u{27a4}\n", theme.accent)
             } else if self.breakpoints.binary_search(&line).is_ok() {
                 ("\u{25cf}\n", theme.error)
+            } else if self.lightbulb == Some(line) && line == current_line {
+                ("\u{1F4A1}\n", theme.warning)
             } else {
                 ("\n", theme.text)
             };
@@ -2966,6 +2996,31 @@ mod tests {
         let mut v = super::EditorView::virtual_doc("t", text, "a.cs", &mut fs, font, "monospace".into());
         v.set_area(super::Rect { x: 0.0, y: 0.0, w: 800.0, h: 400.0 });
         v
+    }
+
+    #[test]
+    fn lightbulb_shows_on_the_cursor_line_only() {
+        let mut v = view("a
+b
+c
+");
+        v.doc.set_cursor(2);
+        v.set_lightbulb(Some(1));
+        let (x, y) = (v.area.x + 4.0, 1.5 * 20.0);
+        assert_eq!(v.lightbulb_at(x, y), Some(1));
+        assert_eq!(v.lightbulb_at(x, 0.5 * 20.0), None, "another line");
+        assert_eq!(v.lightbulb_at(v.text_x() + 8.0, y), None, "in the text");
+        // The cursor leaves the line: hidden; a breakpoint there wins.
+        v.doc.set_cursor(0);
+        assert_eq!(v.lightbulb_at(x, y), None);
+        v.doc.set_cursor(2);
+        v.toggle_breakpoint(1);
+        assert_eq!(v.lightbulb_at(x, y), None);
+        v.toggle_breakpoint(1);
+        // Typing asks again: the bulb goes away.
+        v.doc.insert("x");
+        v.after_edit();
+        assert_eq!(v.lightbulb_at(x, y), None);
     }
 
     #[test]

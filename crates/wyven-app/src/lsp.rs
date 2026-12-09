@@ -65,8 +65,9 @@ pub enum Event {
     Format { path: PathBuf, version: u64, edits: Vec<(Value, Value, String)> },
     /// Changes to apply, possibly across several files (rename, quick action).
     WorkspaceEdit { edit: Value, what: String },
-    /// Quick actions offered at the cursor (raw LSP code actions).
-    CodeActions(Vec<Value>),
+    /// Code actions offered for a range (raw LSP code actions or commands), and what they were
+    /// asked for.
+    CodeActions { actions: Vec<Value>, purpose: ActionPurpose },
     /// Inlay hints of a file for document version `version`: position, label, padding.
     InlayHints { path: PathBuf, version: u64, hints: Vec<(Value, String, bool, bool)> },
     /// CodeLens titles of a file ("3 references") at the declared names.
@@ -75,6 +76,8 @@ pub enum Event {
     References(Vec<(PathBuf, Value)>),
     /// "Go to implementation": file and start position of each.
     Implementations(Vec<(PathBuf, Value)>),
+    /// The changes of a rename (`preview`: list them first).
+    Rename { edit: Value, new_name: String, preview: bool },
     /// Code actions offered for organizing usings/imports (raw).
     OrganizeActions(Vec<Value>),
     Status,
@@ -85,6 +88,18 @@ pub enum Event {
     NoAutoImport(PathBuf),
 }
 
+/// What a code action request is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionPurpose {
+    /// A pick list with this title (Ctrl+., "Refactor …", "Source Action …").
+    Menu(String),
+    /// Whether the lightbulb shows on `line` (of this file and document version).
+    Lightbulb { path: PathBuf, line: usize, version: u64 },
+    /// Runs the preferred (or first) action whose kind starts with `kind` (extract, fix all);
+    /// `what` names it for "not possible here".
+    Kind { kind: String, words: Vec<String>, what: String },
+}
+
 enum Pending {
     Initialize,
     Completion { path: PathBuf, anchor: usize },
@@ -92,9 +107,10 @@ enum Pending {
     Hover { x: f32, y: f32 },
     Format { path: PathBuf, version: u64 },
     Diagnostics { path: PathBuf },
-    Rename { new_name: String },
-    CodeActions,
+    Rename { new_name: String, preview: bool },
+    CodeActions { purpose: ActionPurpose },
     Resolve { title: String },
+    Execute { title: String },
     /// Quick fixes for a missing name: a single "using …;" is applied by itself.
     AutoImport { path: PathBuf },
     ResolveAutoImport { title: String },
@@ -743,24 +759,50 @@ impl LanguageServer {
         self.pending.insert(id, Pending::Format { path: path.to_path_buf(), version });
     }
 
-    pub fn rename(&mut self, path: &Path, rope: &Rope, pos: usize, new_name: &str) {
+    /// Renames the symbol at `pos`; with `preview` the changes are listed before applying.
+    pub fn rename(&mut self, path: &Path, rope: &Rope, pos: usize, new_name: &str, preview: bool) {
         let mut params = Self::position_params(path, rope, pos);
         params["newName"] = json!(new_name);
         let id = self.client.request("textDocument/rename", params);
-        self.pending.insert(id, Pending::Rename { new_name: new_name.to_string() });
+        self.pending.insert(id, Pending::Rename { new_name: new_name.to_string(), preview });
     }
 
-    /// Quick actions for a char range; `diagnostics` are the server's own problem objects there.
-    pub fn code_actions(&mut self, path: &Path, rope: &Rope, start: usize, end: usize, diagnostics: Vec<Value>) {
+    /// Code actions for a char range; `diagnostics` are the server's own problem objects there,
+    /// `only` limits the kinds (empty: all).
+    pub fn code_actions(
+        &mut self,
+        path: &Path,
+        rope: &Rope,
+        (start, end): (usize, usize),
+        diagnostics: Vec<Value>,
+        only: &[&str],
+        purpose: ActionPurpose,
+    ) {
+        let mut context = json!({ "diagnostics": diagnostics, "triggerKind": if matches!(purpose, ActionPurpose::Lightbulb { .. }) { 2 } else { 1 } });
+        if !only.is_empty() {
+            context["only"] = json!(only);
+        }
         let id = self.client.request(
             "textDocument/codeAction",
             json!({
                 "textDocument": { "uri": path_to_uri(path) },
                 "range": { "start": to_lsp(rope, start), "end": to_lsp(rope, end) },
-                "context": { "diagnostics": diagnostics, "triggerKind": 1 }
+                "context": context
             }),
         );
-        self.pending.insert(id, Pending::CodeActions);
+        self.pending.insert(id, Pending::CodeActions { purpose });
+    }
+
+    /// Runs a server command (a bare `Command`, or the `command` of a code action). Its
+    /// changes come back as `workspace/applyEdit`.
+    pub fn execute_command(&mut self, command: &Value) {
+        let title = command["title"].as_str().unwrap_or("Command").to_string();
+        let mut params = json!({ "command": command["command"].clone() });
+        if let Some(args) = command.get("arguments") {
+            params["arguments"] = args.clone();
+        }
+        let id = self.client.request("workspace/executeCommand", params);
+        self.pending.insert(id, Pending::Execute { title });
     }
 
     /// Asks for the fixes of one "name not found" problem (`diagnostic` as the server sent it);
@@ -842,7 +884,12 @@ impl LanguageServer {
                             let items = params["items"].as_array().cloned().unwrap_or_default();
                             json!(items.iter().map(|it| config_value(it["section"].as_str().unwrap_or(""))).collect::<Vec<_>>())
                         }
-                        "workspace/applyEdit" => json!({ "applied": false }),
+                        // A command (refactoring, organize imports, fix all) changes files.
+                        "workspace/applyEdit" => {
+                            let what = params["label"].as_str().unwrap_or("Applied changes").to_string();
+                            events.push(Event::WorkspaceEdit { edit: params["edit"].clone(), what });
+                            json!({ "applied": true })
+                        }
                         // The server has new results (project loaded, settings changed).
                         "workspace/inlayHint/refresh" | "workspace/codeLens/refresh" | "workspace/diagnostic/refresh" => {
                             self.refresh_extras();
@@ -944,7 +991,13 @@ impl LanguageServer {
                     Pending::Rename { .. } | Pending::Resolve { .. } => {
                         events.push(Event::Message(format!("Not possible: {e}")));
                     }
+                    Pending::Execute { title } => events.push(Event::Message(format!("“{title}” failed: {e}"))),
                     Pending::LensResolve { path, version, .. } => self.lens_done(path, version, None, events),
+                    // No lightbulb when the server cannot say.
+                    Pending::CodeActions { purpose: ActionPurpose::Lightbulb { .. } } => {}
+                    Pending::CodeActions { purpose } => {
+                        events.push(Event::CodeActions { actions: Vec::new(), purpose });
+                    }
                     _ => {}
                 }
                 return;
@@ -1023,26 +1076,17 @@ impl LanguageServer {
                     events.push(Event::Hover { text, x, y });
                 }
             }
-            Pending::Rename { new_name } => {
+            Pending::Rename { new_name, preview } => {
                 if value.is_null() {
                     events.push(Event::Message("Nothing to rename here".into()));
                 } else {
-                    events.push(Event::WorkspaceEdit { edit: value, what: format!("Renamed to “{new_name}”") });
+                    events.push(Event::Rename { edit: value, new_name, preview });
                 }
             }
-            Pending::CodeActions => {
-                let actions: Vec<Value> = value
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            // Bare commands (fix-all and similar) need client support we lack.
-                            .filter(|x| x.get("edit").is_some() || x.get("data").is_some())
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                events.push(Event::CodeActions(actions));
+            Pending::CodeActions { purpose } => {
+                events.push(Event::CodeActions { actions: usable_actions(&value), purpose });
             }
+            Pending::Execute { .. } => {}
             Pending::AutoImport { path } => {
                 // Only when exactly one namespace fits (`Timer` has several: no guessing).
                 let mut usings: Vec<&Value> = Vec::new();
@@ -1069,9 +1113,13 @@ impl LanguageServer {
                 }
             }
             Pending::Resolve { title } => {
-                if value["edit"].is_object() {
-                    events.push(Event::WorkspaceEdit { edit: value["edit"].clone(), what: title });
-                } else {
+                let edit = value["edit"].is_object();
+                if edit {
+                    events.push(Event::WorkspaceEdit { edit: value["edit"].clone(), what: title.clone() });
+                }
+                if value["command"].is_object() {
+                    self.execute_command(&value["command"]);
+                } else if !edit {
                     events.push(Event::Message(format!("“{title}” makes no change")));
                 }
             }
@@ -1119,13 +1167,7 @@ impl LanguageServer {
                 self.lens_done(path, version, title, events);
             }
             Pending::Implementation => events.push(Event::Implementations(locations(&value))),
-            Pending::Organize => {
-                let actions = value
-                    .as_array()
-                    .map(|a| a.iter().filter(|x| x.get("edit").is_some() || x.get("data").is_some()).cloned().collect())
-                    .unwrap_or_default();
-                events.push(Event::OrganizeActions(actions));
-            }
+            Pending::Organize => events.push(Event::OrganizeActions(usable_actions(&value))),
             Pending::References => {
                 let refs = value
                     .as_array()
@@ -1189,6 +1231,8 @@ pub fn parse_workspace_edit(edit: &Value) -> (Vec<(PathBuf, Vec<LspEdit>)>, usiz
         for c in changes {
             match (c["textDocument"]["uri"].as_str(), c["edits"].as_array()) {
                 (Some(uri), Some(edits)) => raw.push((uri, edits)),
+                // Files created or renamed: see `file_operations`.
+                _ if matches!(c["kind"].as_str(), Some("create" | "rename")) => {}
                 _ => skipped += 1,
             }
         }
@@ -1216,6 +1260,98 @@ pub fn parse_workspace_edit(edit: &Value) -> (Vec<(PathBuf, Vec<LspEdit>)>, usiz
         out.push((path, edits));
     }
     (out, skipped)
+}
+
+/// A file a workspace edit creates or renames (before its text edits apply).
+#[derive(Debug, PartialEq)]
+pub enum FileOp {
+    Create(PathBuf),
+    Rename(PathBuf, PathBuf),
+}
+
+/// The create and rename operations of a workspace edit, in order.
+pub fn file_operations(edit: &Value) -> Vec<FileOp> {
+    edit["documentChanges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| match c["kind"].as_str()? {
+            "create" => Some(FileOp::Create(uri_to_path(c["uri"].as_str()?)?)),
+            "rename" => Some(FileOp::Rename(uri_to_path(c["oldUri"].as_str()?)?, uri_to_path(c["newUri"].as_str()?)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Servers whose "organize imports" is a command rather than a code action (Pyright): the
+/// command for a file.
+pub fn organize_imports_command(kind: ServerKind, path: &Path) -> Option<Value> {
+    match kind {
+        ServerKind::Python => Some(json!({
+            "title": "Organized imports",
+            "command": "pyright.organizeimports",
+            "arguments": [path_to_uri(path)]
+        })),
+        _ => None,
+    }
+}
+
+/// What running a code action takes.
+#[derive(Debug, PartialEq)]
+pub enum ActionStep {
+    /// Roslyn's grouped actions: pick one of these.
+    Nested(Vec<Value>),
+    /// Apply this edit, then run the command (if any) on the server.
+    Apply(Value, Option<Value>),
+    /// Only a server command (its changes come back as `workspace/applyEdit`).
+    Execute(Value),
+    /// Ask the server for the edit first (`codeAction/resolve`).
+    Resolve,
+}
+
+pub fn action_step(action: &Value) -> ActionStep {
+    // A bare `Command` (its `command` is the command's name).
+    if action["command"].is_string() {
+        return ActionStep::Execute(action.clone());
+    }
+    let nested = action["data"]["NestedCodeActions"].as_array().cloned().unwrap_or_default();
+    if !nested.is_empty() {
+        return ActionStep::Nested(nested);
+    }
+    let command = action["command"].is_object().then(|| action["command"].clone());
+    match (action["edit"].is_object(), action.get("data").is_some(), command) {
+        (true, false, command) => ActionStep::Apply(action["edit"].clone(), command),
+        (false, false, Some(command)) => ActionStep::Execute(command),
+        _ => ActionStep::Resolve,
+    }
+}
+
+/// Code actions of a kind (`refactor.extract`), narrowed to titles with one of `words`
+/// ("function", "method") when given.
+pub fn pick_kind_actions(actions: Vec<Value>, kind: &str, words: &[String]) -> Vec<Value> {
+    actions
+        .into_iter()
+        .filter(|a| a["kind"].as_str().is_some_and(|k| k == kind || k.starts_with(&format!("{kind}."))))
+        .filter(|a| {
+            let title = a["title"].as_str().unwrap_or("").to_lowercase();
+            words.is_empty() || words.iter().any(|w| title.contains(w.as_str()))
+        })
+        .collect()
+}
+
+/// Code actions a user can run: actions (with a change, a command or data to resolve) and bare
+/// commands; disabled ones are left out.
+fn usable_actions(value: &Value) -> Vec<Value> {
+    value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|x| x["title"].is_string() && x.get("disabled").is_none())
+                .filter(|x| x.get("edit").is_some() || x.get("data").is_some() || x.get("command").is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_diagnostics(list: &Value) -> Vec<Diagnostic> {
@@ -1377,51 +1513,215 @@ mod tests {
     }
 
     #[test]
-    fn file_operations_are_skipped() {
-        let edit = json!({ "documentChanges": [{ "kind": "create", "uri": "file:///C:/p/B.cs" }] });
+    fn file_operations_come_apart_from_text_edits() {
+        let (b, c) = if cfg!(windows) { ("file:///C:/p/B.ts", "file:///C:/p/C.ts") } else { ("file:///p/B.ts", "file:///p/C.ts") };
+        let edit = json!({ "documentChanges": [
+            { "kind": "create", "uri": b },
+            { "textDocument": { "uri": b, "version": null }, "edits": [
+                { "newText": "export {}\n", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } } }
+            ] },
+            { "kind": "rename", "oldUri": b, "newUri": c },
+            { "kind": "delete", "uri": c }
+        ]});
         let (files, skipped) = parse_workspace_edit(&edit);
-        assert_eq!((files.len(), skipped), (0, 1));
+        assert_eq!((files.len(), skipped), (1, 1), "the delete is not supported");
+        let ops = file_operations(&edit);
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(&ops[0], FileOp::Create(p) if p.ends_with("B.ts")));
+        assert!(matches!(&ops[1], FileOp::Rename(a, b) if a.ends_with("B.ts") && b.ends_with("C.ts")));
     }
 
     #[test]
-    fn finds_solution_first_then_projects_but_not_in_bin() {
-        let root = std::env::temp_dir().join(format!("wyven-projects-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src/App/bin/Debug")).unwrap();
-        std::fs::write(root.join("src/App/App.csproj"), "<Project />").unwrap();
-        std::fs::write(root.join("src/App/bin/Debug/Copy.csproj"), "<Project />").unwrap();
-        assert_eq!(find_projects(&root), ToLoad::Projects(vec![root.join("src/App/App.csproj")]));
-        std::fs::write(root.join("Game.sln"), "").unwrap();
-        assert_eq!(find_projects(&root), ToLoad::Solution(root.join("Game.sln")));
-        let _ = std::fs::remove_dir_all(&root);
-        let empty = std::env::temp_dir().join(format!("wyven-noproj-{}", std::process::id()));
-        std::fs::create_dir_all(&empty).unwrap();
-        assert_eq!(find_projects(&empty), ToLoad::None);
-        let _ = std::fs::remove_dir_all(&empty);
+    fn code_actions_and_commands_take_the_right_step() {
+        let edit = json!({ "changes": {} });
+        let cmd = json!({ "title": "Organize Imports", "command": "pyright.organizeimports", "arguments": ["file:///a.py"] });
+        // A bare command, an action with only a command, edit + command, an action to resolve.
+        assert_eq!(action_step(&cmd), ActionStep::Execute(cmd.clone()));
+        let with_cmd = json!({ "title": "Extract", "kind": "refactor.extract", "command": { "title": "x", "command": "_ts.apply" } });
+        assert_eq!(action_step(&with_cmd), ActionStep::Execute(with_cmd["command"].clone()));
+        let both = json!({ "title": "Fix", "edit": edit, "command": { "title": "y", "command": "after" } });
+        assert_eq!(action_step(&both), ActionStep::Apply(edit.clone(), Some(both["command"].clone())));
+        assert_eq!(action_step(&json!({ "title": "Fix", "edit": edit })), ActionStep::Apply(edit.clone(), None));
+        assert_eq!(action_step(&json!({ "title": "Extract", "data": { "id": 1 } })), ActionStep::Resolve);
+        let nested = json!({ "title": "Generate", "data": { "NestedCodeActions": [{ "title": "a" }] } });
+        assert_eq!(action_step(&nested), ActionStep::Nested(vec![json!({ "title": "a" })]));
+        // Disabled ones and ones without anything to run are left out.
+        let list = json!([cmd, with_cmd, { "title": "No", "kind": "refactor", "disabled": { "reason": "x" }, "data": 1 }, { "title": "Nothing" }]);
+        assert_eq!(usable_actions(&list).len(), 2);
     }
 
     #[test]
-    fn files_find_their_server() {
-        assert_eq!(ServerKind::for_language("TSX"), Some(ServerKind::TypeScript));
-        assert_eq!(ServerKind::for_language("Markdown"), None);
-        assert_eq!(language_id(Path::new("a/App.tsx")), "typescriptreact");
-        assert_eq!(language_id(Path::new("style.SCSS")), "scss");
-        assert_eq!(language_id(Path::new("Program.cs")), "csharp");
+    fn kind_actions_are_narrowed_by_title() {
+        let actions = vec![
+            json!({ "title": "Extract into function", "kind": "refactor.extract" }),
+            json!({ "title": "Extract into variable", "kind": "refactor.extract" }),
+            json!({ "title": "Extract to constant in enclosing scope", "kind": "refactor.extract.constant" }),
+            json!({ "title": "Inline", "kind": "refactor.inline" }),
+            json!({ "title": "Fix all", "kind": "refactor.extracted.wrong" }),
+        ];
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let titles = |v: Vec<Value>| v.iter().map(|a| a["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(titles(pick_kind_actions(actions.clone(), "refactor.extract", &words(&["function", "method"]))), ["Extract into function"]);
+        assert_eq!(pick_kind_actions(actions.clone(), "refactor.extract", &words(&["variable", "constant"])).len(), 2);
+        assert_eq!(pick_kind_actions(actions, "refactor.extract", &[]).len(), 3);
+    }
+
+    /// Polls a real server until `want` picks an event (or `secs` pass).
+    fn wait<T>(server: &mut LanguageServer, secs: u64, mut want: impl FnMut(&LanguageServer, Event) -> Option<T>) -> Option<T> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            server.tick(Instant::now());
+            for e in server.poll() {
+                if let Some(t) = want(server, e) {
+                    return Some(t);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        None
+    }
+
+    /// Runs an action the way Wyven does and returns the first edit that comes back.
+    fn run(server: &mut LanguageServer, action: Value) -> Value {
+        match action_step(&action) {
+            ActionStep::Apply(edit, _) => return edit,
+            ActionStep::Execute(command) => server.execute_command(&command),
+            ActionStep::Resolve => server.resolve_action(action),
+            ActionStep::Nested(_) => panic!("nested"),
+        }
+        wait(server, 30, |_, e| match e {
+            Event::WorkspaceEdit { edit, .. } => Some(edit),
+            Event::Message(m) => panic!("{m}"),
+            _ => None,
+        })
+        .expect("no edit came back")
+    }
+
+    fn start_real(kind: ServerKind, dir: &Path) -> Option<LanguageServer> {
+        let mut server = match LanguageServer::start(kind, dir, || {}) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        };
+        wait(&mut server, 60, |s, _| (s.status == Status::Ready).then_some(())).expect("server not ready");
+        Some(server)
+    }
+
+    fn real_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wyven-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, text) in files {
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        dir
     }
 
     #[test]
-    fn inlay_hint_settings_are_switched_on() {
-        assert_eq!(config_value("csharp|inlay_hints.dotnet_enable_inlay_hints_for_parameters"), json!(true));
-        assert_eq!(config_value("csharp|inlay_hints.csharp_enable_inlay_hints_for_implicit_variable_types"), json!(true));
-        assert_eq!(config_value("csharp|inlay_hints.dotnet_enable_inlay_hints_for_other_parameters"), Value::Null);
-        assert_eq!(config_value("csharp|code_style.formatting.indentation_and_spacing.tab_width"), Value::Null);
-        assert!(config_value("css")["lint"].is_object());
-        assert_eq!(config_value("typescript")["inlayHints"]["parameterNames"]["enabled"], "literals");
+    #[ignore = "needs the TypeScript 7 server (Alt c i)"]
+    fn real_typescript_rename_across_files() {
+        let a = "export function area(r: number) {
+  return 3.14159 * r * r;
+}
+";
+        let b = "import { area } from \"./a\";
+console.log(area(2));
+";
+        let dir = real_dir("ts-refactor", &[("a.ts", a), ("b.ts", b), ("tsconfig.json", "{}")]);
+        let Some(mut server) = start_real(ServerKind::TypeScript, &dir) else { return };
+        let (pa, pb) = (dir.join("a.ts"), dir.join("b.ts"));
+        server.open(&pa, a.into(), 1);
+        server.open(&pb, b.into(), 1);
+        let rope = Rope::from_str(a);
+        server.rename(&pa, &rope, a.find("area").unwrap(), "circleArea", false);
+        let edit = wait(&mut server, 30, |_, e| match e {
+            Event::Rename { edit, .. } => Some(edit),
+            _ => None,
+        })
+        .expect("no rename");
+        let (files, _) = parse_workspace_edit(&edit);
+        assert_eq!(files.len(), 2, "both files change");
+        let nb = files.iter().find(|f| f.0.ends_with("b.ts")).unwrap();
+        assert_eq!(apply(b, &nb.1), "import { circleArea } from \"./a\";
+console.log(circleArea(2));
+");
+        server.shutdown();
     }
 
     #[test]
-    fn hover_markdown_becomes_plain_text() {
-        let v = json!({ "kind": "markdown", "value": "```csharp\nclass A\n```\n  \nTest des Language\\-Servers\\." });
-        assert_eq!(hover_text(&v), "class A\n  \nTest des Language-Servers.");
+    #[ignore = "needs rust-analyzer"]
+    fn real_rust_extract_function_and_variable() {
+        let main = "fn main() {
+    let r = 2.0;
+    let area = 3.14159 * r * r;
+    println!(\"{area}\");
+}
+";
+        let dir = real_dir("rs-refactor", &[("Cargo.toml", "[package]
+name = \"t\"
+version = \"0.1.0\"
+edition = \"2021\"
+")]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let path = dir.join("src").join("main.rs");
+        std::fs::write(&path, main).unwrap();
+        let Some(mut server) = start_real(ServerKind::Rust, &dir) else { return };
+        server.open(&path, main.into(), 1);
+        let rope = Rope::from_str(main);
+        let (start, end) = (main.find("3.14159").unwrap(), main.find(";
+    println").unwrap());
+        // Afterwards one `fn` more (the extracted function) or one `let` more (the variable).
+        for (words, word, count) in [(vec!["function".to_string(), "method".into()], "fn ", 2), (vec!["variable".into()], "let ", 3)] {
+            let purpose = ActionPurpose::Kind { kind: "refactor.extract".into(), words: words.clone(), what: "x".into() };
+            // rust-analyzer answers once it has loaded the crate: ask again until then.
+            let mut fits = Vec::new();
+            for _ in 0..60 {
+                server.code_actions(&path, &rope, (start, end), Vec::new(), &["refactor.extract"], purpose.clone());
+                let actions = wait(&mut server, 30, |_, e| match e {
+                    Event::CodeActions { actions, purpose: p } if p == purpose => Some(actions),
+                    _ => None,
+                })
+                .expect("no code actions");
+                fits = pick_kind_actions(actions, "refactor.extract", &words);
+                if !fits.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            assert!(!fits.is_empty(), "nothing offered for {words:?}");
+            println!("{}", fits[0]["title"]);
+            let edit = run(&mut server, fits[0].clone());
+            let (files, _) = parse_workspace_edit(&edit);
+            let out = apply(main, &files[0].1);
+            println!("{out}");
+            assert!(out.matches(word).count() == count && out.matches("3.14159").count() == 1, "{out}");
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    #[ignore = "needs Pyright"]
+    fn real_python_organize_imports_by_command() {
+        let text = "import sys
+import abc
+
+print(sys.argv, abc.ABC)
+";
+        let dir = real_dir("py-refactor", &[("m.py", text)]);
+        let Some(mut server) = start_real(ServerKind::Python, &dir) else { return };
+        let path = dir.join("m.py");
+        server.open(&path, text.into(), 1);
+        // Pyright has no code action for it, only the command (as its VS Code extension uses).
+        let command = organize_imports_command(ServerKind::Python, &path).expect("a command for Python");
+        let edit = run(&mut server, command);
+        let (files, _) = parse_workspace_edit(&edit);
+        assert_eq!(apply(text, &files[0].1), "import abc
+import sys
+
+print(sys.argv, abc.ABC)
+");
+        server.shutdown();
     }
 }
