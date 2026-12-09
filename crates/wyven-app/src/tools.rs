@@ -35,6 +35,11 @@ fn ancestors(path: &Path) -> impl Iterator<Item = &Path> {
 }
 
 /// An npm package's command in the nearest `node_modules` above the file, run with node.
+/// A package's program from the nearest `node_modules` above `path`: Node and its script.
+pub fn local_npm_bin(path: &Path, package: &str, bin: &str) -> Option<(PathBuf, Vec<String>)> {
+    local_npm(path, package, bin)
+}
+
 fn local_npm(path: &Path, package: &str, bin: &str) -> Option<(PathBuf, Vec<String>)> {
     for dir in ancestors(path) {
         let pkg = dir.join("node_modules").join(package);

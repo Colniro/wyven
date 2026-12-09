@@ -21,6 +21,8 @@ mod debug;
 mod debug_adapters;
 mod emmet;
 mod preview;
+mod test_panel;
+mod testing;
 mod dock;
 mod diff_view;
 mod editor;
@@ -113,6 +115,7 @@ enum UserEvent {
     Update,
     Task,
     Tools,
+    Tests,
 }
 
 /// Startup profiling: logs elapsed time and RAM after each startup stage.
@@ -241,6 +244,7 @@ enum Focus {
     Git,
     Debug,
     Problems,
+    Tests,
 }
 
 use dock::Panel;
@@ -589,6 +593,9 @@ struct State {
     git: git_panel::GitPanel,
     debugger: debug::Debugger,
     problems: problems::ProblemsPanel,
+    tests: test_panel::TestPanel,
+    /// A test run asked for before the tests were found.
+    pending_test_run: Option<(test_panel::KeyRun, Option<Vec<usize>>)>,
     welcome: welcome::Welcome,
     /// Recent projects for the start page, and when they were read.
     welcome_recent: Option<(Instant, Vec<PathBuf>)>,
@@ -1055,6 +1062,7 @@ impl ApplicationHandler<UserEvent> for App {
                 UserEvent::Git => state.git_poll(),
                 UserEvent::Debug => state.debug_poll(),
                 UserEvent::Task => state.task_poll(),
+                UserEvent::Tests => state.tests_poll(),
                 UserEvent::Tools => state.tools_poll(),
                 UserEvent::Ai => state.ai_poll(),
                 UserEvent::Claude => state.claude_poll(),
@@ -1324,6 +1332,7 @@ impl State {
         let mut git = git_panel::GitPanel::new(fs, ui_font, family.clone());
         let mut debugger = debug::Debugger::new(fs, ui_font, family.clone());
         let problems = problems::ProblemsPanel::new(fs, ui_font, family.clone());
+        let tests = test_panel::TestPanel::new(fs, ui_font, family.clone());
         let welcome_page = welcome::Welcome::new(fs, ui_font, family.clone());
         let debug_proxy = proxy.clone();
         debugger.set_wake(move || {
@@ -1404,6 +1413,8 @@ impl State {
             git,
             debugger,
             problems,
+            tests,
+            pending_test_run: None,
             welcome: welcome_page,
             welcome_recent: None,
             tasks: tasks::TaskRunner::default(),
@@ -1590,6 +1601,7 @@ impl State {
                 Panel::Git => self.git.set_area(c),
                 Panel::Debug => self.debugger.set_area(c),
                 Panel::Problems => self.problems.set_area(c),
+                Panel::Tests => self.tests.set_area(c),
                 Panel::Terminal => self.terminal.set_area(c),
             }
         }
@@ -1694,6 +1706,7 @@ impl State {
             Focus::Git => Some(Panel::Git),
             Focus::Debug => Some(Panel::Debug),
             Focus::Problems => Some(Panel::Problems),
+            Focus::Tests => Some(Panel::Tests),
             Focus::Terminal => Some(Panel::Terminal),
             Focus::Editor => None,
         }
@@ -1734,6 +1747,13 @@ impl State {
             Panel::Problems => {
                 self.dock.show(p);
                 self.focus = Focus::Problems;
+            }
+            Panel::Tests => {
+                self.dock.show(p);
+                self.focus = Focus::Tests;
+                if !self.tests.loaded {
+                    self.tests_refresh();
+                }
             }
             Panel::Terminal => {
                 self.dock.show(p);
@@ -2307,6 +2327,7 @@ impl State {
             }
             B::Refresh => match panel {
                 Panel::Git => self.git.refresh_status(),
+                Panel::Tests => self.tests_refresh(),
                 _ => self.after_files_changed(),
             },
             B::CollapseAll => {
@@ -2320,6 +2341,7 @@ impl State {
                 self.open_profiles_menu(x, y);
             }
             B::ToggleOutput => self.problems.toggle_view(),
+            B::RunTests => self.tests_run(test_panel::KeyRun::All),
             B::Close => {
                 self.close_panel(panel);
                 self.dock_changed();
@@ -2761,6 +2783,7 @@ impl State {
         self.git.set_font(ui);
         self.debugger.set_font(ui);
         self.problems.set_font(ui);
+        self.tests.set_font(ui);
         self.welcome.set_font(ui);
         self.settings_page.set_font(ui, self.family.clone());
         self.dock_bar.set_font(self.renderer.font_system(), ui);
@@ -3416,8 +3439,16 @@ impl State {
         self.active = was;
     }
 
-    /// Runs the linter of a tab's file in the background (nothing without one).
+    /// Runs the linter of a tab's file in the background (nothing without one); its tests are
+    /// read again too.
     fn lint_tab(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(i)
+            && let Some(path) = t.doc.path()
+        {
+            let text = t.doc.text().to_string();
+            let path = path.to_path_buf();
+            self.tests.file_saved(&path, &text);
+        }
         if !self.settings.editor.lint {
             return;
         }
@@ -3869,6 +3900,15 @@ impl State {
         if self.focus == Focus::Problems && self.panel_open(Panel::Problems) && !is_fkey {
             let action = self.problems.key(event);
             self.apply_problem_action(action);
+            return;
+        }
+        if self.focus == Focus::Tests && self.panel_open(Panel::Tests) && !is_fkey && !mods.control_key() && !mods.alt_key() {
+            let (action, run) = self.tests.key(event);
+            if let Some(run) = run {
+                self.tests_run(run);
+            }
+            self.apply_test_action(action);
+            self.window.request_redraw();
             return;
         }
         if self.focus == Focus::Debug && self.panel_open(Panel::Debug) && !is_fkey {
@@ -4511,6 +4551,145 @@ impl State {
             }
         }
         self.problems.set_lsp(list);
+    }
+
+    fn tests_wake(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        std::sync::Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::Tests);
+        })
+    }
+
+    /// The folders tests are looked for in.
+    fn test_roots(&self) -> Vec<PathBuf> {
+        if !self.problems.roots.is_empty() {
+            return self.problems.roots.clone();
+        }
+        self.project_root().map(|r| vec![r.to_path_buf()]).unwrap_or_default()
+    }
+
+    fn tests_refresh(&mut self) {
+        let roots = self.test_roots();
+        if roots.is_empty() {
+            self.show("Open a project folder to find its tests");
+            return;
+        }
+        let wake = self.tests_wake();
+        self.tests.refresh(roots, wake);
+        self.window.request_redraw();
+    }
+
+    /// Runs tests: the panel's selection, all, or the failed ones.
+    fn tests_run(&mut self, what: test_panel::KeyRun) {
+        let selection = match what {
+            test_panel::KeyRun::Selection => Some(self.tests.selection_tests()),
+            _ => None,
+        };
+        self.tests_start(what, selection);
+    }
+
+    fn tests_start(&mut self, what: test_panel::KeyRun, selection: Option<Vec<usize>>) {
+        if !self.tests.loaded {
+            // First call: find the tests, then run.
+            self.tests_refresh();
+            self.pending_test_run = Some((what, selection));
+            self.show("Looking for tests …");
+            return;
+        }
+        self.save_all(false);
+        let wake = self.tests_wake();
+        let result = match (what, selection) {
+            (test_panel::KeyRun::All, _) => self.tests.run_all(wake),
+            (test_panel::KeyRun::Failed, _) => self.tests.run_failed(wake),
+            (test_panel::KeyRun::Selection, sel) => self.tests.run(sel.unwrap_or_default(), false, wake),
+        };
+        match result {
+            Ok(msg) => {
+                if !self.panel_open(Panel::Tests) {
+                    self.dock.show(Panel::Tests);
+                }
+                self.problems.clear_output();
+                self.show(msg);
+            }
+            Err(e) => self.show(e),
+        }
+        self.window.request_redraw();
+    }
+
+    /// Alt → r → n: the test the cursor is in; outside a test, all tests of the file.
+    fn run_test_at_cursor(&mut self) {
+        let Some(path) = self.editor().doc.path().map(Path::to_path_buf) else {
+            self.show("Save the file first");
+            return;
+        };
+        if !self.tests.loaded {
+            self.tests_refresh();
+            self.pending_test_run = Some((test_panel::KeyRun::Selection, None));
+            self.show("Looking for tests …");
+            return;
+        }
+        let ed = self.editor();
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let tests = match self.tests.test_at(&path, line) {
+            Some(i) => vec![i],
+            None => self.tests.tests_in(&path),
+        };
+        if tests.is_empty() {
+            self.show("No test here: Alt → r → a runs all tests, Alt → r → e shows them");
+            return;
+        }
+        self.tests_start(test_panel::KeyRun::Selection, Some(tests));
+    }
+
+    fn tests_poll(&mut self) {
+        let up = self.tests.poll();
+        if up.started {
+            self.problems.clear_output();
+        }
+        for l in up.lines {
+            self.problems.push_output(l);
+        }
+        if let Some(summary) = up.finished {
+            let report = self.tests.failure_report();
+            if !report.is_empty() {
+                self.problems.push_output(String::new());
+                for l in report {
+                    self.problems.push_output(l);
+                }
+            }
+            self.show(summary);
+        }
+        // Found the tests after a run was asked for.
+        if self.tests.loaded
+            && let Some((what, selection)) = self.pending_test_run.take()
+        {
+            if what == test_panel::KeyRun::Selection && selection.is_none() {
+                self.run_test_at_cursor();
+            } else {
+                self.tests_start(what, selection);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn apply_test_click(&mut self, action: test_panel::TestAction, run: bool) {
+        if run {
+            self.tests_run(test_panel::KeyRun::Selection);
+        } else {
+            self.apply_test_action(action);
+        }
+        self.window.request_redraw();
+    }
+
+    fn apply_test_action(&mut self, action: test_panel::TestAction) {
+        match action {
+            test_panel::TestAction::None => {}
+            test_panel::TestAction::Close => {
+                self.close_panel(Panel::Tests);
+                self.dock_changed();
+            }
+            test_panel::TestAction::Open(path, line) => self.apply_problem_action(problems::ProblemAction::Open(path, line, 0)),
+        }
     }
 
     /// Enter or a click on a problem: open the file there.
@@ -7421,11 +7600,17 @@ impl State {
                 if self.tasks.running.is_some() {
                     self.tasks.stop();
                     self.show("Task stopped");
+                } else if self.tests.stop() {
+                    self.show("Tests stopped");
                 } else if self.web_preview.take().is_some() {
                     self.show("Live preview stopped");
                 }
             }
             LivePreview => self.live_preview(None),
+            TestExplorer => self.activate_panel(Panel::Tests),
+            RunAllTests => self.tests_run(test_panel::KeyRun::All),
+            RunFailedTests => self.tests_run(test_panel::KeyRun::Failed),
+            RunTestAtCursor => self.run_test_at_cursor(),
             StopPreview => {
                 let was = self.web_preview.take().is_some();
                 self.show(if was { "Live preview stopped" } else { "No live preview is running" });
@@ -8306,6 +8491,14 @@ impl State {
             }
             return;
         }
+        if self.panel_shown(Panel::Tests) && self.tests.contains(x, y) {
+            self.focus = Focus::Tests;
+            if button == MouseButton::Left {
+                let (action, run) = self.tests.click(x, y);
+                self.apply_test_click(action, run);
+            }
+            return;
+        }
         if self.panel_shown(Panel::Debug) && self.debugger.contains(x, y) {
             self.focus = Focus::Debug;
             if button == MouseButton::Left {
@@ -8483,6 +8676,11 @@ impl State {
         }
         if self.panel_shown(Panel::Problems) && self.problems.contains(x, y) {
             self.problems.scroll_by(-dy.round() as isize);
+            self.window.request_redraw();
+            return;
+        }
+        if self.panel_shown(Panel::Tests) && self.tests.contains(x, y) {
+            self.tests.scroll_by(-dy.round() as isize);
             self.window.request_redraw();
             return;
         }
@@ -8773,6 +8971,10 @@ impl State {
             let focused = self.focus == Focus::Problems;
             self.problems.prepare(self.renderer.font_system(), &self.theme, focused);
         }
+        if self.panel_shown(Panel::Tests) {
+            let focused = self.focus == Focus::Tests;
+            self.tests.prepare(self.renderer.font_system(), &self.theme, focused);
+        }
         // The error count on the Problems icon.
         let (errors, warnings) = self.problems.counts();
         let badge = match (errors, warnings) {
@@ -8905,6 +9107,9 @@ impl State {
         }
         if shown[5] {
             self.problems.draw(theme, self.focus == Focus::Problems, &mut under, &mut text);
+        }
+        if shown[6] {
+            self.tests.draw(theme, self.focus == Focus::Tests, &mut under, &mut text);
         }
         if let (Some(ex), true) = (&self.explorer, shown[0]) {
             ex.draw(theme, self.focus == Focus::Explorer, &mut under, &mut text);

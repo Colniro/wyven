@@ -25,10 +25,11 @@ pub enum Panel {
     Debug,
     Terminal,
     Problems,
+    Tests,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 6] = [Panel::Explorer, Panel::Search, Panel::Git, Panel::Debug, Panel::Terminal, Panel::Problems];
+    pub const ALL: [Panel; 7] = [Panel::Explorer, Panel::Search, Panel::Git, Panel::Debug, Panel::Terminal, Panel::Problems, Panel::Tests];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl Panel {
             Panel::Debug => "DEBUG",
             Panel::Terminal => "TERMINAL",
             Panel::Problems => "PROBLEMS",
+            Panel::Tests => "TESTS",
         }
     }
 
@@ -50,6 +52,7 @@ impl Panel {
             Panel::Debug => "Debug",
             Panel::Terminal => "Terminal",
             Panel::Problems => "Problems",
+            Panel::Tests => "Tests",
         }
     }
 
@@ -812,6 +815,8 @@ pub enum HeaderButton {
     TerminalProfiles,
     /// Problems panel: list ↔ task output.
     ToggleOutput,
+    /// Tests panel: runs all tests.
+    RunTests,
     /// Closes the pane.
     Close,
 }
@@ -827,6 +832,7 @@ impl HeaderButton {
             HeaderButton::NewTerminal => ICON_ADD,
             HeaderButton::TerminalProfiles => ICON_CHEVRON_DOWN,
             HeaderButton::ToggleOutput => ICON_OUTPUT,
+            HeaderButton::RunTests => ICON_PLAY,
             HeaderButton::Close => ICON_CLOSE,
         }
     }
@@ -840,6 +846,7 @@ impl HeaderButton {
             HeaderButton::NewTerminal => "New Terminal",
             HeaderButton::TerminalProfiles => "New Terminal With …",
             HeaderButton::ToggleOutput => "Problems / Task Output (Tab)",
+            HeaderButton::RunTests => "Run All Tests (a)",
             HeaderButton::Close => "Close",
         }
     }
@@ -920,6 +927,7 @@ impl DockBar {
             HeaderButton::NewTerminal,
             HeaderButton::TerminalProfiles,
             HeaderButton::ToggleOutput,
+            HeaderButton::RunTests,
             HeaderButton::Close,
         ]
             .into_iter()
@@ -933,6 +941,7 @@ impl DockBar {
             Panel::Git => vec![HeaderButton::Refresh],
             Panel::Terminal => vec![HeaderButton::NewTerminal, HeaderButton::TerminalProfiles],
             Panel::Problems => vec![HeaderButton::ToggleOutput],
+            Panel::Tests => vec![HeaderButton::RunTests, HeaderButton::Refresh],
             _ => Vec::new(),
         };
         list.push(HeaderButton::Close);

@@ -234,6 +234,20 @@ only the scripts it has), `go` (go.mod), Maven (pom.xml), Gradle (build.gradle) 
 `Alt r x` stops, `Alt r r` (or ▶ at the right end of the tab bar) runs in a new terminal. Errors
 open the Problems panel.
 
+The **Tests** panel (`Alt r e`, the checklist icon) is a test explorer: every test of the project,
+grouped by file, with its last result (✓ passed, ✗ failed with the first line of the reason,
+– skipped). Wyven finds the tests by reading the files, without a build: Rust `#[test]`, pytest
+`test_*` (also in `Test*` classes), Jest and Vitest `test()`/`it()` inside `describe()`, Go
+`TestXxx(t *testing.T)` and C# `[Fact]`, `[Theory]`, `[Test]`, `[TestMethod]`. It runs them with the
+project's own runner (`cargo test`, `pytest`, Jest/Vitest from `node_modules`, `go test`,
+`dotnet test`) and reads each result from its output.
+
+In the panel `r` (or a click on a test's icon) runs the selected test or file, `a` all tests, `f`
+the failed ones again, `Enter` opens the test, `Esc` stops a run. Anywhere: `Alt r n` runs the test
+the cursor is in (outside a test, all tests of the file), `Alt r a` all, `Alt r f` the failed ones.
+The runner's full output and every failure in full are in the Problems panel's output (`Alt r o`).
+Saving a file updates its tests.
+
 What ▶ runs: a Python, PHP, shell or PowerShell file runs on its own (Python with the project's
 `.venv` if there is one); an HTML page opens in the browser (in a Node project the dev server runs
 instead: `npm run dev`, else `start`); otherwise the project; without one the open file if it can

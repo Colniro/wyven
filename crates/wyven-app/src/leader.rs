@@ -87,6 +87,12 @@ pub enum Action {
     /// Build / test / run / clean the project.
     Task(crate::tasks::TaskKind),
     StopTask,
+    /// The Tests panel (test explorer).
+    TestExplorer,
+    RunAllTests,
+    /// The test the cursor is in (or all tests of the file).
+    RunTestAtCursor,
+    RunFailedTests,
     /// Opens the open web page in the browser, reloading on save.
     LivePreview,
     StopPreview,
@@ -230,6 +236,10 @@ const RUN: &[Item] = &[
     item('c', "clean", Task(crate::tasks::TaskKind::Clean)),
     item('x', "stop the running task", StopTask),
     item('l', "live preview of the web page", LivePreview),
+    item('e', "test explorer", TestExplorer),
+    item('a', "run all tests", RunAllTests),
+    item('n', "run the test at the cursor", RunTestAtCursor),
+    item('f', "run failed tests again", RunFailedTests),
     item('p', "problems", ShowProblems),
     item('o', "task output", ShowOutput),
 ];

@@ -23,6 +23,7 @@ pub const ICON_COLLAPSE: char = '\u{E92C}';
 pub const ICON_CLOSE: char = '\u{E711}';
 pub const ICON_ADD: char = '\u{E710}';
 pub const ICON_PROBLEMS: char = '\u{E7BA}';
+pub const ICON_TESTS: char = '\u{E9D5}';
 pub const ICON_OUTPUT: char = '\u{E8A5}';
 pub const ICON_CHEVRON_DOWN: char = '\u{E70D}';
 pub const ICON_PLAY: char = '\u{E768}';
@@ -46,6 +47,7 @@ pub fn panel_icon(p: Panel) -> char {
         Panel::Debug => ICON_DEBUG,
         Panel::Terminal => ICON_TERMINAL,
         Panel::Problems => ICON_PROBLEMS,
+        Panel::Tests => ICON_TESTS,
     }
 }
 
@@ -58,6 +60,7 @@ pub fn panel_color(p: Panel, dark: bool) -> Rgba {
         Panel::Debug => (Rgba::rgb(0x5C, 0xD6, 0x8E), Rgba::rgb(0x1E, 0x9A, 0x55)),
         Panel::Terminal => (Rgba::rgb(0xB9, 0x92, 0xF7), Rgba::rgb(0x7A, 0x4C, 0xD1)),
         Panel::Problems => (Rgba::rgb(0xE8, 0xC5, 0x47), Rgba::rgb(0xA8, 0x84, 0x00)),
+        Panel::Tests => (Rgba::rgb(0x4E, 0xC9, 0xB0), Rgba::rgb(0x16, 0x8A, 0x75)),
     };
     if dark { d } else { l }
 }
@@ -166,6 +169,7 @@ impl ActItem {
             ActItem::Panel(Panel::Git) => "Git (Alt → g → g)",
             ActItem::Panel(Panel::Debug) => "Run and Debug (Alt → d → d)",
             ActItem::Panel(Panel::Problems) => "Problems (Alt → r → p, build: Ctrl+Shift+B)",
+            ActItem::Panel(Panel::Tests) => "Tests (Alt → r → e)",
             ActItem::Panel(Panel::Terminal) => "Terminal (Alt → t)",
             ActItem::Settings => "Settings (Alt → ,)",
         }
