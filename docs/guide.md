@@ -150,8 +150,25 @@ file). Added folders are remembered with the main folder; `Alt p w` saves them a
 Syntax highlighting: C#, JavaScript/JSX, TypeScript/TSX (React), HTML, CSS, JSON, Markdown, TOML,
 Rust, Python, Java, C, C++, Go, PHP, Shell and YAML, with the outline (go to symbol), folding and
 built-in snippets (`rfc`, `useState`, `def`, `main`, `sout`, `iferr` …). In Python and YAML,
-`Enter` after a `:` indents. Python gets a language server too if Pyright or pylsp is installed
-(`npm install -g pyright`).
+`Enter` after a `:` indents.
+
+Language servers beyond C# and the web: Pyright or pylsp (Python), rust-analyzer, clangd (C/C++),
+gopls (Go), Eclipse JDT LS (Java, also the copy in VS Code's Red Hat Java extension), Intelephense
+(PHP), bash-language-server (errors need shellcheck) and yaml-language-server. Wyven finds them on
+`PATH` and where installers put them (`~/.cargo/bin`, `~/go/bin`, LLVM, VS Code's clangd, Visual
+Studio's clangd). A missing one is reported once when you open a file; `Alt c i` installs it in a
+terminal (npm servers into `%APPDATA%\Wyven\servers`, `rustup`, `go install`, `winget` for
+LLVM) and it starts by itself when it is there. `Alt c s` restarts the server of the open file.
+Your own server for any language, or switching one off, goes into `settings.toml`:
+
+```toml
+[lsp.toml]
+command = "taplo"
+args = ["lsp", "stdio"]
+
+[lsp.php]
+enabled = false
+```
 Language servers add errors, completion, hover info, go to definition, references, rename,
 formatting, inlay hints and CodeLens:
 

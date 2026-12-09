@@ -180,7 +180,7 @@ Benutzerhandbuch (englisch): [docs/guide.md](docs/guide.md), Plugins: [docs/plug
 
   Alle anderen Einträge sagen, in welcher Phase sie kommen.
 
-- Syntax-Highlighting mit Tree-sitter für C#, JavaScript/JSX, TypeScript/TSX (React), HTML, CSS, JSON, Markdown, TOML, Rust, Python, Java, C, C++, Go, PHP, Shell und YAML – mit Gliederung, Falten und eingebauten Snippets (React: `rfc`, `useState`; Python: `def`, `main` …). Python bekommt einen Language Server, wenn Pyright oder pylsp installiert ist. Es parst bei jeder Änderung nur den geänderten Teil neu und färbt nur die sichtbaren Zeilen ein.
+- Syntax-Highlighting mit Tree-sitter für C#, JavaScript/JSX, TypeScript/TSX (React), HTML, CSS, JSON, Markdown, TOML, Rust, Python, Java, C, C++, Go, PHP, Shell und YAML – mit Gliederung, Falten und eingebauten Snippets (React: `rfc`, `useState`; Python: `def`, `main` …). Language Server auch für Python (Pyright/pylsp), Rust (rust-analyzer), C/C++ (clangd), Go (gopls), Java (JDT LS), PHP (Intelephense), Shell und YAML: Wyven findet sie selbst, `Alt → c → i` installiert einen fehlenden, `Alt → c → s` startet ihn neu, und unter `[lsp.<sprache>]` in `settings.toml` lässt sich für jede Sprache ein eigener Server eintragen oder einer abschalten. Es parst bei jeder Änderung nur den geänderten Teil neu und färbt nur die sichtbaren Zeilen ein.
 - Mehrere Cursor: `Strg+D` (nächstes gleiches Wort), `Alt+Klick`, `Esc` zurück zu einem Cursor.
 - Zeilenbefehle: `Alt+↑/↓` verschieben, `Alt+Shift+↑/↓` duplizieren, `Strg+Shift+L` löschen.
 - Kommentieren: `Strg+K, Strg+C` / `Strg+K, Strg+U` / `Strg+#`.

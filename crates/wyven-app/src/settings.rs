@@ -113,6 +113,18 @@ height = 35
 url = ""
 # Check automatically (at most once a day). "Help: Check for Updates" always works.
 check = true
+
+# Language servers. Wyven finds these by itself: Roslyn (C#), TypeScript, HTML/CSS/JSON,
+# Pyright or pylsp (Python), rust-analyzer, clangd (C/C++), gopls (Go), Eclipse JDT LS (Java),
+# Intelephense (PHP), bash-language-server, yaml-language-server. A missing one: open a file of
+# that language and press Alt → c → i to install it; Alt → c → s restarts the server.
+# Your own server for a language (name or VS Code id, e.g. python, cpp, toml, markdown):
+# [lsp.toml]
+# command = "taplo"
+# args = ["lsp", "stdio"]
+# Switch a language's server off:
+# [lsp.php]
+# enabled = false
 "#;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -125,6 +137,8 @@ pub struct Settings {
     pub terminal: TerminalSettings,
     pub ai: AiSettings,
     pub update: UpdateSettings,
+    /// Language servers per language: `[lsp.go] command = "gopls"`.
+    pub lsp: std::collections::BTreeMap<String, crate::servers::CustomServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -247,6 +261,7 @@ impl Default for Settings {
             terminal: TerminalSettings::default(),
             ai: AiSettings::default(),
             update: UpdateSettings::default(),
+            lsp: Default::default(),
         }
     }
 }

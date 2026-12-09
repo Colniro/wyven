@@ -66,6 +66,10 @@ pub enum Action {
     ResetLayout,
     /// The color picker for the color at the cursor (CSS, HTML, XAML).
     PickColor,
+    /// Installs the active language's server.
+    LspInstall,
+    /// Starts the active language's server again.
+    LspRestart,
     /// Saved panel layouts: switch, save the current one, delete.
     Layouts,
     /// Two editors side by side (`vertical`) or stacked.
@@ -187,6 +191,8 @@ const CODE: &[Item] = &[
     item('o', "organize usings / imports", Run(Command::OrganizeUsings)),
     item('e', "next error", Run(Command::NextProblem)),
     item('k', "pick color at cursor", PickColor),
+    item('i', "install language server", LspInstall),
+    item('s', "restart language server", LspRestart),
 ];
 
 const WINDOW: &[Item] = &[

@@ -42,6 +42,7 @@ mod settings;
 mod settings_page;
 mod tasks;
 mod welcome;
+mod servers;
 mod snippets;
 mod terminal;
 mod vyre_link;
@@ -543,6 +544,8 @@ struct State {
     servers: HashMap<lsp::ServerKind, lsp::LanguageServer>,
     /// Languages whose server could not start (not retried).
     lsp_failed: HashSet<lsp::ServerKind>,
+    /// A language server being installed in a terminal (looked for until it is there).
+    lsp_install_pending: Option<(lsp::ServerKind, Instant, Instant)>,
     completion: Option<completion::Completion>,
     tooltip: Option<completion::Tooltip>,
     /// Where and since when the mouse rests (for hover info).
@@ -1268,6 +1271,7 @@ impl State {
             Ok(s) => (s, None),
             Err(e) => (settings::Settings::default(), Some(e)),
         };
+        servers::configure(&settings.lsp);
         let fs = renderer.font_system();
         let family = choose_family(fs, &settings.font.family);
         log::info!("font: {family}");
@@ -1419,6 +1423,7 @@ impl State {
             proxy,
             servers: HashMap::new(),
             lsp_failed: HashSet::new(),
+            lsp_install_pending: None,
             completion: None,
             tooltip: None,
             hover_rest: None,
@@ -3937,7 +3942,9 @@ impl State {
                 }
                 Err(e) => {
                     self.lsp_failed.insert(kind);
-                    self.show(e);
+                    if !e.is_empty() {
+                        self.show(e);
+                    }
                 }
             }
         }
@@ -3947,6 +3954,88 @@ impl State {
                 && !server.is_open(path)
             {
                 server.open(path, t.doc.text().to_string(), t.doc.version());
+            }
+        }
+    }
+
+    /// Installs the language server of the active file's language in a new terminal.
+    fn lsp_install(&mut self) {
+        let Some(kind) = self.editor().lsp_kind() else {
+            self.show(format!("Wyven has no language server for {}", self.editor().language_name()));
+            return;
+        };
+        if self.servers.contains_key(&kind) {
+            self.show(format!("The {} language server is already running (Alt → c → s restarts it)", kind.label()));
+            return;
+        }
+        let Some(cmd) = servers::install_command(kind) else {
+            match lsp::find_server(kind, &self.active_root().unwrap_or_default()) {
+                Err(e) if !e.is_empty() => self.show(e),
+                _ => self.show(format!("Wyven cannot install the {} language server by itself", kind.label())),
+            }
+            return;
+        };
+        if cmd.starts_with("npm")
+            && let Some(dir) = servers::servers_dir()
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        if self.terminal.count() == 0 {
+            self.toggle_terminal_on();
+        } else {
+            self.new_terminal();
+        }
+        if let Some(t) = self.terminal.term() {
+            t.write(format!("{cmd}\r").into_bytes());
+        }
+        // The next look (Alt → c → s, or opening a file) tries again.
+        self.lsp_failed.remove(&kind);
+        self.lsp_install_pending = Some((kind, Instant::now(), Instant::now() + Duration::from_secs(3)));
+        self.show(format!("Installing the {} language server … it starts by itself when it is there", kind.label()));
+    }
+
+    /// Stops the active file's language server (or forgets that it was missing) and starts it again.
+    fn lsp_restart(&mut self) {
+        let Some(kind) = self.editor().lsp_kind() else {
+            self.show(format!("No language server for {}", self.editor().language_name()));
+            return;
+        };
+        if let Some(mut s) = self.servers.remove(&kind) {
+            s.shutdown();
+        }
+        self.lsp_failed.remove(&kind);
+        self.refresh_problems();
+        self.lsp_open_all();
+        if self.servers.contains_key(&kind) {
+            self.show(format!("{} language server restarted", kind.label()));
+        }
+    }
+
+    /// After settings.toml changed the servers: all of them start again.
+    fn restart_all_servers(&mut self) {
+        for (_, mut s) in self.servers.drain() {
+            s.shutdown();
+        }
+        self.lsp_failed.clear();
+        self.refresh_problems();
+        self.lsp_open_all();
+    }
+
+    /// While an install runs: look for the server now and then and start it once it is there.
+    fn lsp_install_check(&mut self) {
+        let Some((kind, since, _)) = self.lsp_install_pending else { return };
+        if since.elapsed() > Duration::from_secs(600) || self.servers.contains_key(&kind) {
+            self.lsp_install_pending = None;
+            return;
+        }
+        self.lsp_install_pending = Some((kind, since, Instant::now() + Duration::from_secs(3)));
+        let root = self.active_root().unwrap_or_default();
+        if lsp::find_server(kind, &root).is_ok() {
+            self.lsp_install_pending = None;
+            self.lsp_failed.remove(&kind);
+            self.lsp_open_all();
+            if self.servers.contains_key(&kind) {
+                self.show(format!("{} language server installed and started", kind.label()));
             }
         }
     }
@@ -4515,6 +4604,12 @@ impl State {
     /// show hover info when the mouse rests. Returns when to wake up next.
     fn lsp_tick(&mut self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
+        if let Some((_, _, next)) = self.lsp_install_pending {
+            if now >= next {
+                self.lsp_install_check();
+            }
+            wake = self.lsp_install_pending.map(|p| p.2);
+        }
         for server in self.servers.values_mut() {
             for path in server.due_syncs(now) {
                 if let Some(t) = self.tabs.iter().find(|t| t.doc.path() == Some(path.as_path())) {
@@ -5229,6 +5324,11 @@ impl State {
             return;
         }
         let font_changed = new.font != self.settings.font || new.ui != self.settings.ui;
+        if new.lsp != self.settings.lsp {
+            servers::configure(&new.lsp);
+            // Other servers: start them again with the new settings.
+            self.restart_all_servers();
+        }
         let new_theme = new.theme != self.settings.theme;
         self.settings = new;
         if new_theme {
@@ -6990,6 +7090,8 @@ impl State {
                 }
             }
             ResetLayout => self.reset_layout(),
+            LspInstall => self.lsp_install(),
+            LspRestart => self.lsp_restart(),
             PickColor => match self.editor().color_at_cursor() {
                 Some((s, e, c)) => {
                     let (x, y) = self.cursor_screen();

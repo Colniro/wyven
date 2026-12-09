@@ -1,5 +1,6 @@
 //! Language servers from the app's point of view: finding and starting one server per language
-//! (C#: Roslyn; JS/TS: TypeScript 7's own server; HTML/CSS/JSON: the servers from VS Code),
+//! (C#: Roslyn; JS/TS: TypeScript 7's own server; HTML/CSS/JSON: the servers from VS Code; the
+//! others, and the user's own from settings.toml, are found in `servers.rs`),
 //! keeping open documents in sync, and turning server answers into simple events for the UI.
 
 use std::collections::{HashMap, HashSet};
@@ -210,11 +211,26 @@ pub enum ServerKind {
     Json,
     /// Pyright (or pylsp).
     Python,
+    Rust,
+    /// clangd, for C and C++.
+    Cpp,
+    Go,
+    Java,
+    Php,
+    Shell,
+    Yaml,
+    /// A language without a built-in server, with one set in settings.toml.
+    Other(&'static str),
 }
 
 impl ServerKind {
-    /// By the editor's language name (wyven-syntax).
+    /// By the editor's language name (wyven-syntax). `enabled = false` in settings.toml
+    /// switches a language's server off; `command = …` gives any other language one.
     pub fn for_language(language: &str) -> Option<Self> {
+        let custom = crate::servers::custom_for(language);
+        if custom.as_ref().is_some_and(|c| !c.enabled) {
+            return None;
+        }
         Some(match language {
             "C#" => Self::CSharp,
             "JavaScript" | "TypeScript" | "TSX" => Self::TypeScript,
@@ -222,7 +238,17 @@ impl ServerKind {
             "CSS" => Self::Css,
             "JSON" => Self::Json,
             "Python" => Self::Python,
-            _ => return None,
+            "Rust" => Self::Rust,
+            "C" | "C++" => Self::Cpp,
+            "Go" => Self::Go,
+            "Java" => Self::Java,
+            "PHP" => Self::Php,
+            "Shell" => Self::Shell,
+            "YAML" => Self::Yaml,
+            _ => {
+                custom.filter(|c| !c.command.trim().is_empty())?;
+                Self::Other(wyven_syntax::language_by_name(language)?.name)
+            }
         })
     }
 
@@ -234,6 +260,34 @@ impl ServerKind {
             Self::Css => "CSS",
             Self::Json => "JSON",
             Self::Python => "Python",
+            Self::Rust => "Rust",
+            Self::Cpp => "C/C++",
+            Self::Go => "Go",
+            Self::Java => "Java",
+            Self::Php => "PHP",
+            Self::Shell => "Shell",
+            Self::Yaml => "YAML",
+            Self::Other(name) => name,
+        }
+    }
+
+    /// The editor languages this server serves (for the settings).
+    pub fn languages(self) -> &'static [&'static str] {
+        match self {
+            Self::CSharp => &["C#"],
+            Self::TypeScript => &["TypeScript", "JavaScript", "TSX"],
+            Self::Html => &["HTML"],
+            Self::Css => &["CSS"],
+            Self::Json => &["JSON"],
+            Self::Python => &["Python"],
+            Self::Rust => &["Rust"],
+            Self::Cpp => &["C++", "C"],
+            Self::Go => &["Go"],
+            Self::Java => &["Java"],
+            Self::Php => &["PHP"],
+            Self::Shell => &["Shell"],
+            Self::Yaml => &["YAML"],
+            Self::Other(_) => &[],
         }
     }
 }
@@ -260,6 +314,9 @@ pub fn language_id(path: &Path) -> &'static str {
         Some("php") => "php",
         Some("sh" | "bash") => "shellscript",
         Some("yml" | "yaml") => "yaml",
+        Some("rs") => "rust",
+        Some("toml") => "toml",
+        Some("md" | "markdown") => "markdown",
         _ => "plaintext",
     }
 }
@@ -270,13 +327,18 @@ fn web_servers_dir() -> Option<PathBuf> {
 }
 
 fn find_on_path(exe: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
+    crate::servers::find_exe(exe.trim_end_matches(".exe"))
 }
 
-/// Program and arguments for a language server, or why it is missing.
-pub fn find_server(kind: ServerKind) -> Result<(PathBuf, Vec<String>), String> {
-    let setup = "install with: cd %APPDATA%\\Wyven\\servers && npm install typescript vscode-langservers-extracted";
+/// Program and arguments for a language server, or why it is missing (an empty message:
+/// nothing to say, no server is set up for that language).
+pub fn find_server(kind: ServerKind, root: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    match crate::servers::find(kind, root) {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => {}
+        Err(m) => return Err(if m.tell { m.message } else { String::new() }),
+    }
+    let setup = "Alt → c → i installs it";
     match kind {
         ServerKind::CSharp => find_csharp_server().ok_or_else(|| {
             "No C# language server found: install the C# extension in VS Code or set WYVEN_CSHARP_SERVER".to_string()
@@ -311,31 +373,8 @@ pub fn find_server(kind: ServerKind) -> Result<(PathBuf, Vec<String>), String> {
                 .ok_or("Node.js is needed for the HTML/CSS/JSON servers but was not found")?;
             Ok((node, vec![script.display().to_string(), "--stdio".into()]))
         }
-        ServerKind::Python => find_python_server().ok_or_else(|| {
-            "No Python language server found: install with `npm install -g pyright` or `pip install python-lsp-server`".to_string()
-        }),
+        _ => Err(String::new()),
     }
-}
-
-/// Pyright from Wyven's server folder or PATH, else pylsp on PATH.
-fn find_python_server() -> Option<(PathBuf, Vec<String>)> {
-    let stdio = || vec!["--stdio".to_string()];
-    if let Some(script) = web_servers_dir().map(|d| d.join("pyright").join("langserver.index.js"))
-        && script.is_file()
-        && let Some(node) = find_on_path(if cfg!(windows) { "node.exe" } else { "node" })
-    {
-        return Some((node, vec![script.display().to_string(), "--stdio".into()]));
-    }
-    let names: &[&str] = if cfg!(windows) {
-        &["pyright-langserver.cmd", "pyright-langserver.exe", "basedpyright-langserver.exe", "pylsp.exe"]
-    } else {
-        &["pyright-langserver", "basedpyright-langserver", "pylsp"]
-    };
-    names.iter().find_map(|n| {
-        let p = find_on_path(n)?;
-        let args = if n.starts_with("pylsp") { Vec::new() } else { stdio() };
-        Some((p, args))
-    })
 }
 
 /// Finds a C# language server: env var, Roslyn from the VS Code C# extension, csharp-ls.
@@ -467,7 +506,7 @@ impl LanguageServer {
     /// Starts the server for a language. `wake` is called (on another thread) whenever a
     /// message arrives, so the UI can process it.
     pub fn start(kind: ServerKind, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
-        let (program, args) = find_server(kind)?;
+        let (program, args) = find_server(kind, root)?;
         log::info!("starting {} server {}", kind.label(), program.display());
         let (tx, rx) = mpsc::channel();
         let client = Client::spawn(kind.label(), &program, &args, root, move |m| {
