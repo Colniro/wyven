@@ -147,7 +147,11 @@ file). Added folders are remembered with the main folder; `Alt p w` saves them a
 
 ## Languages
 
-Syntax highlighting: C#, JavaScript, TypeScript/TSX, HTML, CSS, JSON, Markdown, TOML, Rust.
+Syntax highlighting: C#, JavaScript/JSX, TypeScript/TSX (React), HTML, CSS, JSON, Markdown, TOML,
+Rust, Python, Java, C, C++, Go, PHP, Shell and YAML, with the outline (go to symbol), folding and
+built-in snippets (`rfc`, `useState`, `def`, `main`, `sout`, `iferr` …). In Python and YAML,
+`Enter` after a `:` indents. Python gets a language server too if Pyright or pylsp is installed
+(`npm install -g pyright`).
 Language servers add errors, completion, hover info, go to definition, references, rename,
 formatting, inlay hints and CodeLens:
 
@@ -189,10 +193,17 @@ servers and from the last build, grouped by file; a click or `Enter` jumps there
 count shows on its icon in the activity bar. `Tab` switches to the output of the last task.
 
 `Ctrl+Shift+B` (or `Alt r b`) builds the project in the background after saving all files: Wyven
-finds `dotnet` (.sln/.csproj), `cargo` (Cargo.toml) or `npm` (package.json). `Alt r t` tests,
-`Alt r c` cleans, `Alt r x` stops, `Alt r r` (or ▶ at the right end of the tab bar) runs the program
-in a new terminal. Errors open the
-Problems panel.
+finds `dotnet` (.sln/.csproj), `cargo` (Cargo.toml), `npm`/`pnpm`/`yarn`/`bun` (package.json,
+only the scripts it has), `go` (go.mod), Maven (pom.xml), Gradle (build.gradle) or Python
+(pyproject.toml, requirements.txt: tests with `pytest`). `Alt r t` tests, `Alt r c` cleans,
+`Alt r x` stops, `Alt r r` (or ▶ at the right end of the tab bar) runs in a new terminal. Errors
+open the Problems panel.
+
+What ▶ runs: a Python, PHP, shell or PowerShell file runs on its own (Python with the project's
+`.venv` if there is one); an HTML page opens in the browser (in a Node project the dev server runs
+instead: `npm run dev`, else `start`); otherwise the project; without one the open file if it can
+run alone (`node`, `go run`, `java File.java`, C/C++ compiled with gcc/g++ and then started). When
+there is nothing to run, ▶ is hidden; its tooltip says what it will do.
 
 **Git changes:** click a change bar left of the text to see the lines of the last commit in a card
 below; "Revert" puts them back.

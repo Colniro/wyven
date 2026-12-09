@@ -149,6 +149,11 @@ fn fold_of(node: Node, rope: &Rope) -> Option<(usize, usize)> {
     if node.kind() == "element" {
         return Some((sr, er));
     }
+    // Python: an indented `block` after `def …:` / `if …:` folds from its header line.
+    if node.kind() == "block" && node.child(0).is_some_and(|c| c.kind() != "{") {
+        let header = node.parent().map_or(sr, |p| p.start_position().row);
+        return (er > header).then_some((header, er));
+    }
     let n = node.child_count();
     if n < 2 {
         return None;
@@ -197,6 +202,7 @@ fn kind_label(kind: &str) -> &'static str {
         "impl" => "impl",
         "constant" => "constant",
         "module" | "namespace" => "namespace",
+        "type" => "type",
         _ => "symbol",
     }
 }
@@ -306,6 +312,71 @@ fn definitions() -> Vec<Def> {
             tags: Some(|| format!("{}
 (impl_item type: (_) @name) @definition.impl", tree_sitter_rust::TAGS_QUERY)),
             line_comment: Some("//"),
+        },
+        Def {
+            name: "Python",
+            extensions: &["py", "pyw", "pyi"],
+            language: || tree_sitter_python::LANGUAGE.into(),
+            query: || tree_sitter_python::HIGHLIGHTS_QUERY.into(),
+            tags: Some(|| tree_sitter_python::TAGS_QUERY.into()),
+            line_comment: Some("#"),
+        },
+        Def {
+            name: "Java",
+            extensions: &["java"],
+            language: || tree_sitter_java::LANGUAGE.into(),
+            query: || tree_sitter_java::HIGHLIGHTS_QUERY.into(),
+            tags: Some(|| tree_sitter_java::TAGS_QUERY.into()),
+            line_comment: Some("//"),
+        },
+        Def {
+            name: "C",
+            extensions: &["c", "h"],
+            language: || tree_sitter_c::LANGUAGE.into(),
+            query: || tree_sitter_c::HIGHLIGHT_QUERY.into(),
+            tags: Some(|| tree_sitter_c::TAGS_QUERY.into()),
+            line_comment: Some("//"),
+        },
+        Def {
+            name: "C++",
+            extensions: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "ino"],
+            language: || tree_sitter_cpp::LANGUAGE.into(),
+            // The C++ query only adds to the C one; C++-specific rules first.
+            query: || format!("{}\n{}", tree_sitter_cpp::HIGHLIGHT_QUERY, tree_sitter_c::HIGHLIGHT_QUERY),
+            tags: Some(|| tree_sitter_cpp::TAGS_QUERY.into()),
+            line_comment: Some("//"),
+        },
+        Def {
+            name: "Go",
+            extensions: &["go"],
+            language: || tree_sitter_go::LANGUAGE.into(),
+            query: || tree_sitter_go::HIGHLIGHTS_QUERY.into(),
+            tags: Some(|| tree_sitter_go::TAGS_QUERY.into()),
+            line_comment: Some("//"),
+        },
+        Def {
+            name: "PHP",
+            extensions: &["php", "phtml"],
+            language: || tree_sitter_php::LANGUAGE_PHP.into(),
+            query: || tree_sitter_php::HIGHLIGHTS_QUERY.into(),
+            tags: Some(|| tree_sitter_php::TAGS_QUERY.into()),
+            line_comment: Some("//"),
+        },
+        Def {
+            name: "Shell",
+            extensions: &["sh", "bash", "zsh", "bashrc", "zshrc", "profile"],
+            language: || tree_sitter_bash::LANGUAGE.into(),
+            query: || tree_sitter_bash::HIGHLIGHT_QUERY.into(),
+            tags: None,
+            line_comment: Some("#"),
+        },
+        Def {
+            name: "YAML",
+            extensions: &["yml", "yaml"],
+            language: || tree_sitter_yaml::LANGUAGE.into(),
+            query: || tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
+            tags: None,
+            line_comment: Some("#"),
         },
     ]
 }
@@ -695,5 +766,34 @@ enum E { One }
         let fresh = Syntax::new(config, doc.text());
         assert_eq!(incremental, flatten(&fresh.highlights(doc.text(), 0..len), 0..len));
         assert!(incremental.iter().any(|s| s.highlight == Highlight::Comment));
+    }
+
+    #[test]
+    fn new_languages_load_highlight_and_find_symbols() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("a.py", "# hi\ndef greet(name):\n    return 'x'\n\nclass A:\n    pass\n", Some("greet")),
+            ("A.java", "// hi\nclass A { void m() { String s = \"x\"; } }\n", Some("A")),
+            ("a.c", "// hi\nint main(void) { char *s = \"x\"; return 0; }\n", Some("main")),
+            ("a.cpp", "// hi\nclass A { };\nint main() { auto s = \"x\"; return 0; }\n", Some("main")),
+            ("a.go", "// hi\npackage main\nfunc main() { s := \"x\" }\n", Some("main")),
+            ("a.php", "<?php\n// hi\nfunction greet() { return 'x'; }\n", Some("greet")),
+            ("a.sh", "# hi\necho \"x\"\n", None),
+            ("a.yml", "# hi\nkey: 'x'\n", None),
+        ];
+        for (file, text, symbol) in cases {
+            let config = language_for_path(Path::new(file)).unwrap_or_else(|| panic!("{file}: no language"));
+            let rope = Rope::from_str(text);
+            let syntax = Syntax::new(config, &rope);
+            let spans = syntax.highlights(&rope, 0..rope.len_bytes());
+            assert!(spans.iter().any(|s| s.highlight == Highlight::Comment), "{file}: no comment color");
+            assert!(spans.iter().any(|s| s.highlight == Highlight::String), "{file}: no string color");
+            if let Some(sym) = symbol {
+                assert!(syntax.symbols(&rope).iter().any(|s| s.name == *sym), "{file}: symbol {sym} missing");
+            }
+        }
+        // Python folds its indented blocks from the header line.
+        let rope = Rope::from_str("def f():\n    a = 1\n    b = 2\n");
+        let py = Syntax::new(language_for_path(Path::new("a.py")).unwrap(), &rope);
+        assert!(py.fold_ranges(&rope).contains(&(0, 2)), "{:?}", py.fold_ranges(&rope));
     }
 }

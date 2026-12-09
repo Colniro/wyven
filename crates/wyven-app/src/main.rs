@@ -56,6 +56,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The run plan for a folder and file, and when it was found.
+struct RunCache {
+    root: Option<PathBuf>,
+    file: Option<PathBuf>,
+    at: Instant,
+    plan: Option<tasks::RunPlan>,
+}
+
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -480,6 +488,8 @@ struct State {
     tab_icons: (Buffer, Buffer, Buffer),
     /// The mouse is over the run button.
     run_hover: bool,
+    /// What ▶ runs for (folder, file), checked again after a moment (files may appear).
+    run_cache: std::cell::RefCell<Option<RunCache>>,
 
     explorer: Option<Explorer>,
     /// Where the panels are docked and which ones show.
@@ -896,8 +906,10 @@ impl ApplicationHandler<UserEvent> for App {
                     state.run_hover = run_hover;
                     state.tooltip = run_hover.then(|| {
                         let r = state.run_button().unwrap_or_default();
+                        let what = state.run_target().map_or_else(String::new, |p| p.label().to_string());
                         let fs = state.renderer.font_system();
-                        let tip = "Run the project in a terminal (Alt → r → r) · F5 debugs · Ctrl+Shift+B builds";
+                        let tip = format!("{what} (Alt → r → r) · F5 debugs · Ctrl+Shift+B builds");
+                        let tip = tip.as_str();
                         let tx = (r.x + r.w - state.ui_font.cell_w * tip.chars().count() as f32).max(0.0);
                         completion::Tooltip::new(fs, state.ui_font, &state.family, &state.theme, tip, tx, r.y + r.h + 6.0)
                     });
@@ -1323,6 +1335,7 @@ impl State {
             tab_hover: None,
             tab_icons,
             run_hover: false,
+            run_cache: Default::default(),
             tab_bar_keys: (0, 0),
             status_texts: Default::default(),
             explorer: None,
@@ -1827,10 +1840,23 @@ impl State {
         (close, dot, run)
     }
 
-    /// The ▶ button at the right end of the tab bar.
+    /// What ▶ runs for the active file and folder (`None`: nothing to run, no button).
+    fn run_target(&self) -> Option<tasks::RunPlan> {
+        let root = self.active_root();
+        let file = self.editor().doc.path().map(Path::to_path_buf);
+        let mut cache = self.run_cache.borrow_mut();
+        let fresh = cache.as_ref().is_some_and(|c| c.root == root && c.file == file && c.at.elapsed() < Duration::from_secs(3));
+        if !fresh {
+            let plan = tasks::run_plan(root.as_deref(), file.as_deref());
+            *cache = Some(RunCache { root, file, at: Instant::now(), plan });
+        }
+        cache.as_ref().and_then(|c| c.plan.clone())
+    }
+
+    /// The ▶ button at the right end of the tab bar, only when there is something to run.
     fn run_button(&self) -> Option<Rect> {
         let t = self.layout.tabs;
-        if self.zen || t.h <= 0.0 || self.explorer.is_none() {
+        if self.zen || t.h <= 0.0 || self.tabs[self.active].settings_page || self.run_target().is_none() {
             return None;
         }
         let s = (t.h * 0.8).round();
@@ -4301,28 +4327,24 @@ impl State {
 
     /// Build, test or clean in the background (errors go to Problems); run in a terminal.
     fn run_task(&mut self, kind: tasks::TaskKind) {
+        if kind == tasks::TaskKind::Run {
+            self.run_current();
+            return;
+        }
         let Some(root) = self.active_root().or_else(|| self.editor().doc.path().and_then(Path::parent).map(Path::to_path_buf)) else {
             self.show("Open a project folder first.");
             return;
         };
         let Some(tool) = tasks::detect(&root) else {
-            self.show("No project found here (.sln, .csproj, Cargo.toml or package.json).");
+            self.show("No project found here (.sln, .csproj, Cargo.toml, package.json, go.mod, pom.xml, build.gradle or pyproject.toml).");
             return;
         };
-        // Like Visual Studio: save before building.
-        self.save_all(false);
-        if kind == tasks::TaskKind::Run {
-            let Some(line) = tool.terminal_line(kind) else { return };
-            if self.terminal.count() == 0 {
-                self.toggle_terminal_on();
-            } else {
-                self.new_terminal();
-            }
-            if let Some(t) = self.terminal.term() {
-                t.write(format!("{line}\r").into_bytes());
-            }
+        if tool.command(kind).is_none() {
+            self.show(format!("{} is not available for this project", kind.verb()));
             return;
         }
+        // Like Visual Studio: save before building.
+        self.save_all(false);
         let proxy = self.proxy.clone();
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
             let _ = proxy.send_event(UserEvent::Task);
@@ -4339,6 +4361,35 @@ impl State {
             }
         }
         self.window.request_redraw();
+    }
+
+    /// ▶: runs the project or the open file in a terminal, or opens a web page in the browser.
+    fn run_current(&mut self) {
+        *self.run_cache.borrow_mut() = None;
+        let Some(plan) = self.run_target() else {
+            self.show("Nothing to run here: open a project folder or a file that can run (Python, JavaScript, HTML, Go, Java, C/C++ …).");
+            return;
+        };
+        self.save_all(false);
+        match &plan {
+            tasks::RunPlan::Browser { path, .. } => {
+                let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+                let msg = vyre_link::open(&url, &self.window);
+                self.show(msg);
+            }
+            tasks::RunPlan::Terminal { .. } => {
+                if self.terminal.count() == 0 {
+                    self.toggle_terminal_on();
+                } else {
+                    self.new_terminal();
+                }
+                let shell = tasks::Shell::of(&self.terminal.shell);
+                let Some(line) = plan.terminal_line(shell) else { return };
+                if let Some(t) = self.terminal.term() {
+                    t.write(format!("{line}\r").into_bytes());
+                }
+            }
+        }
     }
 
     fn task_poll(&mut self) {

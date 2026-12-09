@@ -114,7 +114,7 @@ pub struct TerminalPanel {
     label_names: Vec<String>,
     header_text: String,
     ui: FontMetrics,
-    shell: String,
+    pub shell: String,
     args: Vec<String>,
     cwd: PathBuf,
     area: Rect,

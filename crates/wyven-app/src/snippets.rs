@@ -59,6 +59,14 @@ const IDS: &[(&str, &str)] = &[
     ("toml", "TOML"),
     ("rust", "Rust"),
     ("python", "Python"),
+    ("java", "Java"),
+    ("c", "C"),
+    ("cpp", "C++"),
+    ("go", "Go"),
+    ("php", "PHP"),
+    ("shellscript", "Shell"),
+    ("yaml", "YAML"),
+    ("javascriptreact", "JavaScript"),
 ];
 
 pub fn language_of_id(id: &str) -> Option<&'static str> {
@@ -293,6 +301,61 @@ const RUST: &[Builtin] = &[
     s("println", "println!", "println!(\"$1\");$0"),
 ];
 
+const REACT: &[Builtin] = &[
+    s("rfc", "React function component", "export default function ${1:$TM_FILENAME_BASE}($2) {\n\treturn (\n\t\t<div>$0</div>\n\t);\n}"),
+    s("useState", "useState hook", "const [${1:state}, set${2:State}] = useState(${3:initial});$0"),
+    s("useEffect", "useEffect hook", "useEffect(() => {\n\t$0\n}, [$1]);"),
+    s("imr", "import React", "import { ${1:useState} } from 'react';$0"),
+];
+
+const PYTHON: &[Builtin] = &[
+    s("def", "Function", "def ${1:name}($2):\n\t${0:pass}"),
+    s("class", "Class", "class ${1:Name}:\n\tdef __init__(self$2):\n\t\t${0:pass}"),
+    s("main", "if __name__ == '__main__'", "def main():\n\t${0:pass}\n\n\nif __name__ == \"__main__\":\n\tmain()"),
+    s("for", "for loop", "for ${1:item} in ${2:items}:\n\t${0:pass}"),
+    s("forr", "for in range", "for ${1:i} in range(${2:10}):\n\t${0:pass}"),
+    s("while", "while loop", "while ${1:condition}:\n\t${0:pass}"),
+    s("if", "if statement", "if ${1:condition}:\n\t${0:pass}"),
+    s("ifelse", "if-else", "if ${1:condition}:\n\t$2\nelse:\n\t${0:pass}"),
+    s("try", "try-except", "try:\n\t$1\nexcept ${2:Exception} as ${3:e}:\n\t${0:raise}"),
+    s("with", "with open", "with open(${1:\"file.txt\"}, \"${2:r}\") as ${3:f}:\n\t$0"),
+    s("print", "print", "print($1)$0"),
+    s("lc", "List comprehension", "[${1:x} for ${2:x} in ${3:items}]$0"),
+];
+
+const JAVA: &[Builtin] = &[
+    s("main", "main method", "public static void main(String[] args) {\n\t$0\n}"),
+    s("class", "Class", "public class ${1:$TM_FILENAME_BASE} {\n\t$0\n}"),
+    s("sout", "System.out.println", "System.out.println($1);$0"),
+    s("for", "for loop", "for (int ${1:i} = 0; $1 < ${2:n}; $1++) {\n\t$0\n}"),
+    s("foreach", "for-each loop", "for (${1:var} ${2:item} : ${3:items}) {\n\t$0\n}"),
+    s("if", "if statement", "if (${1:condition}) {\n\t$0\n}"),
+    s("try", "try-catch", "try {\n\t$1\n} catch (${2:Exception} ${3:e}) {\n\t$0\n}"),
+];
+
+const GO: &[Builtin] = &[
+    s("main", "main package", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\t$0\n}"),
+    s("func", "Function", "func ${1:name}($2) $3{\n\t$0\n}"),
+    s("iferr", "if err != nil", "if err != nil {\n\treturn ${1:err}\n}$0"),
+    s("for", "for loop", "for ${1:i} := 0; $1 < ${2:n}; $1++ {\n\t$0\n}"),
+    s("forr", "for range", "for ${1:_}, ${2:v} := range ${3:items} {\n\t$0\n}"),
+    s("struct", "Struct", "type ${1:Name} struct {\n\t$0\n}"),
+    s("pl", "fmt.Println", "fmt.Println($1)$0"),
+];
+
+const C_LIKE: &[Builtin] = &[
+    s("main", "main function", "int main(${1:void}) {\n\t$0\n\treturn 0;\n}"),
+    s("inc", "#include", "#include <${1:stdio.h}>$0"),
+    s("for", "for loop", "for (int ${1:i} = 0; $1 < ${2:n}; $1++) {\n\t$0\n}"),
+    s("if", "if statement", "if (${1:condition}) {\n\t$0\n}"),
+    s("printf", "printf", "printf(\"$1\\n\"$2);$0"),
+];
+
+const CPP_ONLY: &[Builtin] = &[
+    s("cout", "std::cout", "std::cout << $1 << std::endl;$0"),
+    s("class", "Class", "class ${1:Name} {\npublic:\n\t$1();\n\t$0\n};"),
+];
+
 /// The snippets for a language (as named by the syntax highlighter): the user's first, then
 /// the built-in ones whose prefix they do not take.
 pub fn for_language(lang: &str, user: &UserSnippets) -> Vec<Snippet> {
@@ -309,8 +372,14 @@ pub fn for_language(lang: &str, user: &UserSnippets) -> Vec<Snippet> {
 fn builtin(lang: &str) -> Vec<&'static Builtin> {
     let lists: &[&[Builtin]] = match lang {
         "C#" => &[CSHARP],
-        "JavaScript" => &[SCRIPT],
-        "TypeScript" | "TSX" => &[SCRIPT, TYPESCRIPT_ONLY],
+        "JavaScript" => &[SCRIPT, REACT],
+        "TypeScript" => &[SCRIPT, TYPESCRIPT_ONLY],
+        "TSX" => &[SCRIPT, TYPESCRIPT_ONLY, REACT],
+        "Python" => &[PYTHON],
+        "Java" => &[JAVA],
+        "Go" => &[GO],
+        "C" => &[C_LIKE],
+        "C++" => &[C_LIKE, CPP_ONLY],
         "HTML" => &[HTML],
         "CSS" => &[CSS],
         "Rust" => &[RUST],
@@ -336,6 +405,11 @@ pub fn template(lang: &str) -> String {
 		],
 		"description": "Public method"
 	}"#,
+        "Python" | "Shell" | "YAML" => r##""Example": {
+		"prefix": "todo",
+		"body": "# TODO: $0",
+		"description": "A TODO comment"
+	}"##,
         _ => r#""Example": {
 		"prefix": "todo",
 		"body": "// TODO: $0",

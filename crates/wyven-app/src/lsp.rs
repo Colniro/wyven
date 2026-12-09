@@ -208,6 +208,8 @@ pub enum ServerKind {
     Html,
     Css,
     Json,
+    /// Pyright (or pylsp).
+    Python,
 }
 
 impl ServerKind {
@@ -219,6 +221,7 @@ impl ServerKind {
             "HTML" => Self::Html,
             "CSS" => Self::Css,
             "JSON" => Self::Json,
+            "Python" => Self::Python,
             _ => return None,
         })
     }
@@ -230,6 +233,7 @@ impl ServerKind {
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Json => "JSON",
+            Self::Python => "Python",
         }
     }
 }
@@ -248,6 +252,14 @@ pub fn language_id(path: &Path) -> &'static str {
         Some("less") => "less",
         Some("jsonc") => "jsonc",
         Some("json") => "json",
+        Some("py" | "pyw" | "pyi") => "python",
+        Some("java") => "java",
+        Some("c" | "h") => "c",
+        Some("cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") => "cpp",
+        Some("go") => "go",
+        Some("php") => "php",
+        Some("sh" | "bash") => "shellscript",
+        Some("yml" | "yaml") => "yaml",
         _ => "plaintext",
     }
 }
@@ -299,7 +311,31 @@ pub fn find_server(kind: ServerKind) -> Result<(PathBuf, Vec<String>), String> {
                 .ok_or("Node.js is needed for the HTML/CSS/JSON servers but was not found")?;
             Ok((node, vec![script.display().to_string(), "--stdio".into()]))
         }
+        ServerKind::Python => find_python_server().ok_or_else(|| {
+            "No Python language server found: install with `npm install -g pyright` or `pip install python-lsp-server`".to_string()
+        }),
     }
+}
+
+/// Pyright from Wyven's server folder or PATH, else pylsp on PATH.
+fn find_python_server() -> Option<(PathBuf, Vec<String>)> {
+    let stdio = || vec!["--stdio".to_string()];
+    if let Some(script) = web_servers_dir().map(|d| d.join("pyright").join("langserver.index.js"))
+        && script.is_file()
+        && let Some(node) = find_on_path(if cfg!(windows) { "node.exe" } else { "node" })
+    {
+        return Some((node, vec![script.display().to_string(), "--stdio".into()]));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["pyright-langserver.cmd", "pyright-langserver.exe", "basedpyright-langserver.exe", "pylsp.exe"]
+    } else {
+        &["pyright-langserver", "basedpyright-langserver", "pylsp"]
+    };
+    names.iter().find_map(|n| {
+        let p = find_on_path(n)?;
+        let args = if n.starts_with("pylsp") { Vec::new() } else { stdio() };
+        Some((p, args))
+    })
 }
 
 /// Finds a C# language server: env var, Roslyn from the VS Code C# extension, csharp-ls.
