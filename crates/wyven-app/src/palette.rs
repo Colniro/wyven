@@ -97,6 +97,8 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
         ("Task: Run in Terminal", "Alt r r", Ld(L::Task(crate::tasks::TaskKind::Run))),
         ("Task: Clean", "Alt r c", Ld(L::Task(crate::tasks::TaskKind::Clean))),
         ("Task: Stop", "Alt r x", Ld(L::StopTask)),
+        ("Live Preview: Open in Browser", "Alt r l", Ld(L::LivePreview)),
+        ("Live Preview: Stop", "", Ld(L::StopPreview)),
         ("View: Problems", "Alt r p", Ld(L::ShowProblems)),
         ("View: Task Output", "Alt r o", Ld(L::ShowOutput)),
         ("Terminal: Close Terminal", "× in the list", Ld(L::CloseTerminal)),

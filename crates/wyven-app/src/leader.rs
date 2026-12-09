@@ -87,6 +87,9 @@ pub enum Action {
     /// Build / test / run / clean the project.
     Task(crate::tasks::TaskKind),
     StopTask,
+    /// Opens the open web page in the browser, reloading on save.
+    LivePreview,
+    StopPreview,
     ShowProblems,
     ShowOutput,
 }
@@ -226,6 +229,7 @@ const RUN: &[Item] = &[
     item('r', "run in a terminal", Task(crate::tasks::TaskKind::Run)),
     item('c', "clean", Task(crate::tasks::TaskKind::Clean)),
     item('x', "stop the running task", StopTask),
+    item('l', "live preview of the web page", LivePreview),
     item('p', "problems", ShowProblems),
     item('o', "task output", ShowOutput),
 ];

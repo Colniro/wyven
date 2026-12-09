@@ -19,6 +19,8 @@ mod ctxmenu;
 mod custom_keys;
 mod debug;
 mod debug_adapters;
+mod emmet;
+mod preview;
 mod dock;
 mod diff_view;
 mod editor;
@@ -551,6 +553,8 @@ struct State {
     lsp_install_pending: Option<(lsp::ServerKind, Instant, Instant)>,
     /// Formatters and linters (Prettier, Ruff, Black, ESLint).
     tools: tools::Tools,
+    /// Live preview server for web pages (reloads on save).
+    web_preview: Option<preview::Preview>,
     /// Files whose language-server formatting should be saved when it arrives.
     format_then_save: HashSet<PathBuf>,
     /// Files linted since they were opened.
@@ -1440,6 +1444,7 @@ impl State {
             lsp_failed: HashSet::new(),
             lsp_install_pending: None,
             tools,
+            web_preview: None,
             format_then_save: HashSet::new(),
             linted: HashSet::new(),
             completion: None,
@@ -4570,6 +4575,45 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// Alt → r → l and ▶ on a web page: shows `page` (else the open HTML file, else the project's
+    /// index.html) through the live preview server, which reloads it on every save.
+    fn live_preview(&mut self, page: Option<PathBuf>) {
+        let is_html = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let page = page
+            .or_else(|| self.editor().doc.path().filter(|p| is_html(p)).map(Path::to_path_buf))
+            .or_else(|| self.project_root().map(|r| r.join("index.html")).filter(|p| p.is_file()));
+        let Some(page) = page else {
+            self.show("Live preview: open an HTML file first");
+            return;
+        };
+        // Serve the project folder when the page is in it (so /css/… links work), else its folder.
+        let root = self
+            .project_root()
+            .filter(|r| page.starts_with(r))
+            .map(Path::to_path_buf)
+            .or_else(|| page.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let url = match self.web_preview.as_ref().and_then(|p| p.url_for(&page)) {
+            Some(url) => url,
+            None => {
+                self.web_preview = None;
+                match preview::Preview::start(&root) {
+                    Ok(p) => {
+                        let url = p.url_for(&page);
+                        self.web_preview = Some(p);
+                        match url {
+                            Some(u) => u,
+                            None => return self.show("Live preview: the page is outside the served folder"),
+                        }
+                    }
+                    Err(e) => return self.show(format!("Live preview does not start: {e}")),
+                }
+            }
+        };
+        let msg = vyre_link::open(&url, &self.window);
+        self.show(format!("Live preview: {url} reloads on every save. {msg}"));
+    }
+
     /// ▶: runs the project or the open file in a terminal, or opens a web page in the browser.
     fn run_current(&mut self) {
         *self.run_cache.borrow_mut() = None;
@@ -4579,11 +4623,7 @@ impl State {
         };
         self.save_all(false);
         match &plan {
-            tasks::RunPlan::Browser { path, .. } => {
-                let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
-                let msg = vyre_link::open(&url, &self.window);
-                self.show(msg);
-            }
+            tasks::RunPlan::Browser { path, .. } => self.live_preview(Some(path.clone())),
             tasks::RunPlan::Terminal { .. } => {
                 if self.terminal.count() == 0 {
                     self.toggle_terminal_on();
@@ -6525,8 +6565,18 @@ impl State {
                 let head = sel.primary().head;
                 let start = ed.word_start();
                 let word = ed.doc.text().slice(start..head).to_string();
-                let Some(sn) = snippets::find(ed.language_name(), &word, &self.user_snippets) else { return false };
-                self.insert_snippet(start, head, &sn.body);
+                if let Some(sn) = snippets::find(ed.language_name(), &word, &self.user_snippets) {
+                    self.insert_snippet(start, head, &sn.body);
+                    return true;
+                }
+                // Emmet: `ul>li*3`, `.card`, `m10` …
+                let ext = ed.doc.path().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let Some(mode) = emmet::mode_for(ed.language_name(), &ext) else { return false };
+                let rope = ed.doc.text();
+                let line_start = rope.line_to_char(rope.char_to_line(head));
+                let line_before = rope.slice(line_start..head).to_string();
+                let Some((offset, body)) = emmet::expansion(mode, &line_before) else { return false };
+                self.insert_snippet(line_start + offset, head, &body);
                 true
             }
             Key::Named(NamedKey::Escape) if self.git_peek.is_some() => {
@@ -7371,7 +7421,14 @@ impl State {
                 if self.tasks.running.is_some() {
                     self.tasks.stop();
                     self.show("Task stopped");
+                } else if self.web_preview.take().is_some() {
+                    self.show("Live preview stopped");
                 }
+            }
+            LivePreview => self.live_preview(None),
+            StopPreview => {
+                let was = self.web_preview.take().is_some();
+                self.show(if was { "Live preview stopped" } else { "No live preview is running" });
             }
             ShowProblems => {
                 self.problems.view = problems::View::Problems;

@@ -152,6 +152,17 @@ Rust, Python, Java, C, C++, Go, PHP, Shell and YAML, with the outline (go to sym
 built-in snippets (`rfc`, `useState`, `def`, `main`, `sout`, `iferr` …). In Python and YAML,
 `Enter` after a `:` indents.
 
+Emmet in HTML, PHP, Vue/Svelte, JSX/TSX and CSS/SCSS/Less: write an abbreviation and press `Tab`.
+`ul>li.item$*3`, `div#app.card>h1{Title}+p`, `a[href=#]`, `(header>nav)+main`, `.box`, `!` (an
+HTML document), `lorem20`, `input:email`; in JSX `class` becomes `className`. In JavaScript files
+it only expands where an element can stand (after `return (`, `=>`, `&&`, a tag, or at the start
+of a line). CSS: `m10-20` → `margin: 10px 20px;`, `w100p`, `fz1.5r`, `df`, `jcc`, `c#333`.
+`Tab` then visits the empty places.
+
+Live preview: `▶` on an HTML file (or `Alt r l`) opens it through a small server on 127.0.0.1
+that serves the project folder; every save of the page or a file it loads (CSS, JS, images)
+reloads the browser. `Alt r x` or "Live Preview: Stop" ends it.
+
 Language servers beyond C# and the web: Pyright or pylsp (Python), rust-analyzer, clangd (C/C++),
 gopls (Go), Eclipse JDT LS (Java, also the copy in VS Code's Red Hat Java extension), Intelephense
 (PHP), bash-language-server (errors need shellcheck) and yaml-language-server. Wyven finds them on
