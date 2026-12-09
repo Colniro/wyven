@@ -36,6 +36,7 @@ mod leader;
 mod lsp;
 mod markdown;
 mod menu;
+mod merge;
 mod metrics;
 mod palette;
 mod popup;
@@ -594,6 +595,10 @@ struct State {
     debugger: debug::Debugger,
     problems: problems::ProblemsPanel,
     tests: test_panel::TestPanel,
+    /// The branch list was opened to merge a branch (not to switch).
+    branch_merge: bool,
+    /// Alt → g → x was pressed once: a second press soon aborts.
+    abort_armed: Option<Instant>,
     /// A test run asked for before the tests were found.
     pending_test_run: Option<(test_panel::KeyRun, Option<Vec<usize>>)>,
     welcome: welcome::Welcome,
@@ -1414,6 +1419,8 @@ impl State {
             debugger,
             problems,
             tests,
+            branch_merge: false,
+            abort_armed: None,
             pending_test_run: None,
             welcome: welcome_page,
             welcome_recent: None,
@@ -6253,6 +6260,34 @@ impl State {
                     self.show(e);
                     self.git.refresh_status();
                 }
+                R::Merged(Ok(msg)) | R::Aborted(Ok(msg)) => {
+                    let conflicts = msg.contains("conflicts");
+                    self.show(if conflicts { format!("{msg}: open a file and choose per conflict (Alt → g → k jumps to the next)") } else { msg });
+                    self.git.refresh_status();
+                    self.reload_changed_files();
+                    self.load_git_heads();
+                    if conflicts {
+                        self.show_git_panel();
+                    }
+                }
+                R::Merged(Err(e)) | R::Aborted(Err(e)) => {
+                    self.show(e);
+                    self.git.refresh_status();
+                    self.reload_changed_files();
+                }
+                R::Branches(Ok(list)) if self.branch_merge => {
+                    let current = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
+                    let items: Vec<(String, wyven_lsp::Value)> =
+                        list.into_iter().filter(|b| *b != current).map(|b| (b.clone(), wyven_lsp::Value::String(b))).collect();
+                    if items.is_empty() {
+                        self.branch_merge = false;
+                        self.show("No other branch to merge");
+                    } else {
+                        let fs = self.renderer.font_system();
+                        let title = format!("Merge which branch into “{current}”? (digit or Enter, Esc)");
+                        self.overlay = Overlay::Branches(menu::Menu::new(fs, self.ui_font, &title, items));
+                    }
+                }
                 R::Branches(Ok(list)) => {
                     let current = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
                     let mut items = vec![("+ new branch …".to_string(), wyven_lsp::Value::Null)];
@@ -6290,6 +6325,39 @@ impl State {
 
     fn git_command(&mut self, cmd: leader::GitCmd) {
         use leader::GitCmd as G;
+        // Conflicts in the open file: no repository needed.
+        let how = match cmd {
+            G::AcceptCurrent => Some(merge::Resolution::Current),
+            G::AcceptIncoming => Some(merge::Resolution::Incoming),
+            G::AcceptBoth => Some(merge::Resolution::Both),
+            _ => None,
+        };
+        if let Some(how) = how {
+            self.accept_conflict_at_cursor(how);
+            return;
+        }
+        if let G::AcceptAllCurrent | G::AcceptAllIncoming = cmd {
+            let how = if cmd == G::AcceptAllCurrent { merge::Resolution::Current } else { merge::Resolution::Incoming };
+            let n = self.editor_mut().resolve_all_conflicts(how);
+            if n == 0 {
+                self.show("No merge conflicts in this file");
+            } else {
+                self.lsp_after_edit();
+                self.show(format!("{n} conflict{} resolved: save, then commit (Alt → g → c)", if n == 1 { "" } else { "s" }));
+            }
+            return;
+        }
+        if let G::NextConflict | G::PrevConflict = cmd {
+            let back = cmd == G::PrevConflict;
+            match self.editor_mut().next_conflict(back) {
+                Some(i) => {
+                    let n = self.editor().conflicts().len();
+                    self.show(format!("Conflict {} of {n}: Alt → g → 1 current, 2 incoming, 3 both (or click above it)", i + 1));
+                }
+                None => self.show("No merge conflicts in this file"),
+            }
+            return;
+        }
         if self.git.repo.is_none() {
             let msg = if self.explorer.is_none() {
                 "No folder open: Alt → p → o opens one."
@@ -6302,14 +6370,15 @@ impl State {
             }
         }
         let busy = self.git.busy.clone();
-        if let (Some(b), G::Commit | G::Sync | G::Branch | G::NewBranch) = (&busy, cmd) {
+        if let (Some(b), G::Commit | G::Sync | G::Branch | G::NewBranch | G::Merge | G::Abort) = (&busy, cmd) {
             self.show(format!("Git is busy: {b}"));
             return;
         }
         match cmd {
             G::Panel => self.show_git_panel(),
             G::Commit => {
-                if self.git.message.trim().is_empty() {
+                // A merge or rebase can finish with git's own message.
+                if self.git.message.trim().is_empty() && self.git.conflicts().1.is_none() {
                     self.show_git_panel();
                     self.show("Type a commit message, then Ctrl+Enter");
                 } else {
@@ -6317,7 +6386,32 @@ impl State {
                 }
             }
             G::Sync => self.git.sync(),
-            G::Branch => self.git.branches(),
+            G::Branch => {
+                self.branch_merge = false;
+                self.git.branches();
+            }
+            G::Merge => {
+                if let (_, Some(op)) = self.git.conflicts() {
+                    self.show(format!("A {} is in progress: finish it (Alt → g → c) or abort it (Alt → g → x) first", op.label().to_lowercase()));
+                    return;
+                }
+                self.branch_merge = true;
+                self.git.branches();
+            }
+            G::Abort => {
+                let Some(op) = self.git.conflicts().1 else {
+                    self.show("No merge or rebase in progress");
+                    return;
+                };
+                if self.abort_armed.is_some_and(|t| t.elapsed().as_secs() < 5) {
+                    self.abort_armed = None;
+                    self.git.abort();
+                } else {
+                    self.abort_armed = Some(Instant::now());
+                    self.show(format!("Abort the {}? Everything goes back to before it, resolved conflicts too. Press Alt → g → x again to abort.", op.label().to_lowercase()));
+                }
+            }
+            G::AcceptCurrent | G::AcceptIncoming | G::AcceptBoth | G::AcceptAllCurrent | G::AcceptAllIncoming | G::NextConflict | G::PrevConflict => {}
             G::NewBranch => self.start_new_branch(),
             G::Diff => match self.editor().doc.path().map(Path::to_path_buf) {
                 Some(p) => self.open_diff(&p),
@@ -6336,6 +6430,34 @@ impl State {
                 self.git.blame(&path, line, x, y);
             }
         }
+    }
+
+    /// Alt → g → 1/2/3: the conflict the cursor is in (or the next one below it).
+    fn accept_conflict_at_cursor(&mut self, how: merge::Resolution) {
+        let ed = self.editor_mut();
+        ed.sync_conflicts();
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let conflicts = ed.conflicts();
+        let i = conflicts.iter().position(|c| line >= c.start && line <= c.end).or_else(|| conflicts.iter().position(|c| c.start > line));
+        match i {
+            Some(i) => self.resolve_conflict(i, how),
+            None => self.show("No merge conflict at the cursor"),
+        }
+    }
+
+    fn resolve_conflict(&mut self, i: usize, how: merge::Resolution) {
+        if !self.editor_mut().resolve_conflict(i, how) {
+            return;
+        }
+        self.lsp_after_edit();
+        let left = self.editor().conflicts().len();
+        if left > 0 {
+            self.show(format!("{left} conflict{} left in this file (Alt → g → k: next)", if left == 1 { "" } else { "s" }));
+        } else {
+            let hint = if self.git.conflicts().1.is_some() { ": save, then commit (Alt → g → c)" } else { "" };
+            self.show(format!("All conflicts in this file resolved{hint}"));
+        }
+        self.window.request_redraw();
     }
 
     fn show_git_panel(&mut self) {
@@ -6534,6 +6656,7 @@ impl State {
         let picked = match key {
             Key::Named(NamedKey::Escape) => {
                 self.overlay = Overlay::None;
+                self.branch_merge = false;
                 return;
             }
             Key::Named(NamedKey::ArrowUp) => {
@@ -6550,6 +6673,13 @@ impl State {
         };
         let Some(picked) = picked else { return };
         self.overlay = Overlay::None;
+        if std::mem::take(&mut self.branch_merge) {
+            if let Some(branch) = picked.as_str() {
+                self.save_all(false);
+                self.git.merge(branch.to_string());
+            }
+            return;
+        }
         match picked.as_str() {
             Some(branch) => {
                 if self.git.status.as_ref().is_some_and(|s| s.branch == branch) {
@@ -8567,6 +8697,13 @@ impl State {
             return;
         }
         if button != MouseButton::Left || !self.editor().contains(x, y) {
+            return;
+        }
+        if self.diff.is_none()
+            && let Some((i, how)) = self.editor().conflict_action_at(x, y)
+        {
+            self.focus = Focus::Editor;
+            self.resolve_conflict(i, how);
             return;
         }
         if self.diff.is_none()

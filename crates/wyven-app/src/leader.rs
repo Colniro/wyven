@@ -109,6 +109,17 @@ pub enum GitCmd {
     NewBranch,
     Diff,
     Blame,
+    /// Merges another branch into the current one.
+    Merge,
+    /// Aborts a merge, rebase … in progress (asks by a second press).
+    Abort,
+    NextConflict,
+    PrevConflict,
+    AcceptCurrent,
+    AcceptIncoming,
+    AcceptBoth,
+    AcceptAllCurrent,
+    AcceptAllIncoming,
 }
 
 pub struct Item {
@@ -173,6 +184,13 @@ const GIT: &[Item] = &[
     item('n', "new branch", Git(GitCmd::NewBranch)),
     item('d', "diff current file", Git(GitCmd::Diff)),
     item('l', "line blame", Git(GitCmd::Blame)),
+    item('m', "merge a branch into this one", Git(GitCmd::Merge)),
+    item('k', "next conflict", Git(GitCmd::NextConflict)),
+    item('p', "previous conflict", Git(GitCmd::PrevConflict)),
+    item('1', "conflict: accept current", Git(GitCmd::AcceptCurrent)),
+    item('2', "conflict: accept incoming", Git(GitCmd::AcceptIncoming)),
+    item('3', "conflict: accept both", Git(GitCmd::AcceptBoth)),
+    item('x', "abort merge / rebase", Git(GitCmd::Abort)),
 ];
 
 const DEBUG: &[Item] = &[

@@ -871,7 +871,7 @@ pub struct Strip {
 /// Draws the headers of the panes and knows where tabs and buttons are.
 pub struct DockBar {
     labels: Vec<Buffer>,
-    widths: [f32; 6],
+    widths: [f32; Panel::ALL.len()],
     icons: Vec<(HeaderButton, Buffer)>,
     pub spans: Vec<TabSpan>,
     pub buttons: Vec<(usize, Panel, HeaderButton, Rect)>,
@@ -886,7 +886,7 @@ impl DockBar {
         let icon_family = crate::chrome::icon_family(fs);
         let mut bar = Self {
             labels: Vec::new(),
-            widths: [0.0; 6],
+            widths: [0.0; Panel::ALL.len()],
             icons: Vec::new(),
             spans: Vec::new(),
             buttons: Vec::new(),

@@ -201,6 +201,16 @@ Change bars in the gutter, the Git panel (`Alt g g`) with commit message and cha
 side-by-side diffs (`Alt g d`, `F8` jumps between changes), sync, branches and blame. Everything
 runs in the background with the `git` you have installed.
 
+**Merge conflicts.** `Alt g m` merges another branch into the current one. Where git stops at a
+conflict, each block (`<<<<<<<` … `=======` … `>>>>>>>`) is tinted, current side green, incoming
+side in the accent color, and a row above it offers *Accept Current | Accept Incoming | Accept
+Both*: a click resolves the block. From the keyboard `Alt g k` / `Alt g p` jump to the next or
+previous conflict and `Alt g 1`, `2`, `3` accept current, incoming or both at the cursor; the
+palette also has "Accept All Current / Incoming" for the whole file. Undo brings a block back. The
+Git panel shows the merge (or rebase, cherry-pick, revert) in progress and lists conflicted files
+first; Enter opens them. Committing is refused while markers remain; with an empty message the
+merge is committed with git's own message, a rebase continues. `Alt g x` (twice) aborts.
+
 ## Layouts, colors, brackets
 
 `Alt w l` lists saved layouts: switch with Enter or a click, save the current arrangement under a

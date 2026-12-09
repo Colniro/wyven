@@ -434,6 +434,9 @@ pub struct EditorView {
     /// CodeLens rows, sorted by line; shown when `show_code_lens`.
     lenses: Vec<CodeLens>,
     pub show_code_lens: bool,
+    /// Merge conflicts in the text (`<<<<<<<` … `>>>>>>>`) and the version they were read at.
+    conflicts: Vec<crate::merge::Conflict>,
+    conflicts_version: Option<u64>,
     /// Brackets colored by nesting depth.
     pub bracket_colors: bool,
     /// Thin lines at each indentation level.
@@ -626,6 +629,8 @@ impl EditorView {
             show_inlay_hints: false,
             lenses: Vec::new(),
             show_code_lens: false,
+            conflicts: Vec::new(),
+            conflicts_version: None,
             bracket_colors: true,
             indent_guides: true,
             color_preview: true,
@@ -1277,7 +1282,99 @@ impl EditorView {
 
     /// Rows above a line: its CodeLens.
     fn rows_above(&self, line: usize) -> usize {
-        usize::from(self.show_code_lens && self.lenses.binary_search_by_key(&line, |l| l.line).is_ok())
+        usize::from(self.conflict_starting(line).is_some() || (self.show_code_lens && self.lenses.binary_search_by_key(&line, |l| l.line).is_ok()))
+    }
+
+    // ----- merge conflicts -----
+
+    /// Reads the conflicts again when the text changed.
+    pub fn sync_conflicts(&mut self) {
+        let version = self.doc.version();
+        if self.conflicts_version == Some(version) {
+            return;
+        }
+        self.conflicts_version = Some(version);
+        let found = crate::merge::find(self.doc.text());
+        if found != self.conflicts {
+            self.conflicts = found;
+            self.marks_gen += 1;
+        }
+    }
+
+    pub fn conflicts(&self) -> &[crate::merge::Conflict] {
+        &self.conflicts
+    }
+
+    fn conflict_starting(&self, line: usize) -> Option<usize> {
+        self.conflicts.binary_search_by_key(&line, |c| c.start).ok()
+    }
+
+    /// The choice under a window position on a conflict's actions row: the conflict and how.
+    pub fn conflict_action_at(&self, x: f32, y: f32) -> Option<(usize, crate::merge::Resolution)> {
+        let a = self.area;
+        if x < a.x + self.gutter_w() || x >= self.text_right() || y < a.y + self.sticky_h() || y >= a.y + a.h {
+            return None;
+        }
+        let row = ((y - a.y) / self.font.line_h) as usize;
+        let (line, kind) = self.row_map().at(row)?;
+        if kind != RowKind::Lens {
+            return None;
+        }
+        let i = self.conflict_starting(line)?;
+        let col = ((x - self.text_x() + self.scroll_x) / self.font.cell_w).max(0.0) as usize;
+        let indent = self.indent_cols(line);
+        crate::merge::action_at(col.checked_sub(indent)?).map(|how| (i, how))
+    }
+
+    /// Width of a line's indentation in cells (tabs expanded).
+    fn indent_cols(&self, line: usize) -> usize {
+        let tab = self.doc.tab_width;
+        self.doc.text().line(line).chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { tab } else { 1 }).sum()
+    }
+
+    /// Replaces conflict `i` by the chosen side(s).
+    pub fn resolve_conflict(&mut self, i: usize, how: crate::merge::Resolution) -> bool {
+        self.sync_conflicts();
+        let Some(c) = self.conflicts.get(i).cloned() else { return false };
+        let rope = self.doc.text();
+        let (start, end) = c.range(rope);
+        let text = c.resolved(rope, how);
+        self.doc.replace_range(start, end, &text);
+        let pos = start.min(self.doc.text().len_chars());
+        self.doc.set_selection(wyven_buffer::Selection::point(pos));
+        self.after_edit();
+        self.sync_conflicts();
+        self.ensure_cursor_visible();
+        true
+    }
+
+    /// Resolves every conflict of the file the same way; returns how many.
+    pub fn resolve_all_conflicts(&mut self, how: crate::merge::Resolution) -> usize {
+        self.sync_conflicts();
+        let n = self.conflicts.len();
+        // From the end, so the earlier blocks keep their lines.
+        for i in (0..n).rev() {
+            self.resolve_conflict(i, how);
+        }
+        n
+    }
+
+    /// The next conflict after the cursor (or before it with `back`), wrapping around.
+    pub fn next_conflict(&mut self, back: bool) -> Option<usize> {
+        self.sync_conflicts();
+        if self.conflicts.is_empty() {
+            return None;
+        }
+        let line = self.doc.text().char_to_line(self.doc.selection().primary().head);
+        let i = if back {
+            self.conflicts.iter().rposition(|c| c.start < line).unwrap_or(self.conflicts.len() - 1)
+        } else {
+            self.conflicts.iter().position(|c| c.start > line).unwrap_or(0)
+        };
+        let start = self.conflicts[i].start;
+        let pos = self.doc.text().line_to_char(start);
+        self.jump_to(pos);
+        Some(i)
     }
 
     /// Rows below a line: the further lines of an AI suggestion.
@@ -1899,6 +1996,7 @@ impl EditorView {
 
     /// Re-shapes the visible text if anything relevant changed.
     pub fn prepare(&mut self, fs: &mut FontSystem, theme: &Theme) {
+        self.sync_conflicts();
         if let Some(base) = &self.git_base {
             if self.git_marks_version != Some(self.doc.version()) {
                 self.git_marks = wyven_git::line_marks(base, &self.doc.text().to_string());
@@ -1936,6 +2034,9 @@ impl EditorView {
         let row_map = self.row_map();
         let lines = row_map.lines.clone();
         let lens_title = |line: usize| -> Option<&str> {
+            if self.conflicts.binary_search_by_key(&line, |c| c.start).is_ok() {
+                return Some(crate::merge::ACTIONS);
+            }
             if !self.show_code_lens {
                 return None;
             }
@@ -2237,6 +2338,22 @@ impl EditorView {
                 h: lh * (1 + map.wrap_rows(cur_line)) as f32,
                 color: theme.current_line,
             });
+        }
+
+        // Merge conflicts: current side green, incoming blue, markers stronger.
+        if !self.conflicts.is_empty() {
+            for &line in &lines {
+                let Some(row) = row_of(line) else { continue };
+                let Some(part) = self.conflicts.iter().find_map(|c| c.part(line)) else { continue };
+                let color = match part {
+                    crate::merge::Part::Marker => theme.gutter_text.with_alpha(0x30),
+                    crate::merge::Part::Current => theme.git_added.with_alpha(0x26),
+                    crate::merge::Part::Base => theme.gutter_text.with_alpha(0x18),
+                    crate::merge::Part::Incoming => theme.accent.with_alpha(0x26),
+                };
+                let h = lh * (1 + map.wrap_rows(line)) as f32;
+                under.push(Quad { x: text_left, y: row_y(row), w: text_right - text_left, h, color });
+            }
         }
 
         // The debugger's line, and a faint tint on breakpoint lines.
@@ -2849,6 +2966,65 @@ mod tests {
         let mut v = super::EditorView::virtual_doc("t", text, "a.cs", &mut fs, font, "monospace".into());
         v.set_area(super::Rect { x: 0.0, y: 0.0, w: 800.0, h: 400.0 });
         v
+    }
+
+    #[test]
+    fn merge_conflicts_get_an_actions_row_and_resolve() {
+        use crate::merge::Resolution;
+        use super::RowKind;
+        let text = "a
+<<<<<<< HEAD
+    mine
+=======
+    theirs
+>>>>>>> feature
+b
+<<<<<<< HEAD
+x
+=======
+y
+>>>>>>> f
+";
+        let mut v = view(text);
+        v.sync_conflicts();
+        assert_eq!(v.conflicts().len(), 2);
+        // The actions row comes before the `<<<<<<<` line.
+        let map = v.row_map();
+        assert_eq!(map.at(1), Some((1, RowKind::Lens)));
+        assert_eq!(map.at(2), Some((1, RowKind::Text)));
+        // A click on "Accept Incoming".
+        let y = 1.5 * 20.0;
+        let x_at = |col: f32| v.text_x() - v.scroll_x + col * 8.0 + 2.0;
+        assert_eq!(v.conflict_action_at(x_at(0.0), y), Some((0, Resolution::Current)));
+        assert_eq!(v.conflict_action_at(x_at(14.0), y), None, "between the choices");
+        assert_eq!(v.conflict_action_at(x_at(20.0), y), Some((0, Resolution::Incoming)));
+        assert_eq!(v.conflict_action_at(x_at(0.0), 2.5 * 20.0), None, "not on the text row");
+        assert!(v.resolve_conflict(0, Resolution::Incoming));
+        assert_eq!(v.doc.text().to_string(), "a
+    theirs
+b
+<<<<<<< HEAD
+x
+=======
+y
+>>>>>>> f
+");
+        assert_eq!(v.conflicts().len(), 1);
+        assert_eq!(v.row_map().at(3), Some((3, RowKind::Lens)), "the other block moved up");
+        // Undo brings the block back; "accept all" takes the same side everywhere.
+        v.doc.undo();
+        v.after_edit();
+        v.sync_conflicts();
+        assert_eq!(v.conflicts().len(), 2);
+        assert_eq!(v.resolve_all_conflicts(Resolution::Both), 2);
+        assert_eq!(v.doc.text().to_string(), "a
+    mine
+    theirs
+b
+x
+y
+");
+        assert!(v.conflicts().is_empty());
     }
 
     #[test]

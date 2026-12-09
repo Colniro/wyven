@@ -33,6 +33,10 @@ pub enum GitResult {
     Blame(Result<BlameLine, String>, f32, f32),
     /// Changes of a file thrown away (its relative path).
     Discarded(Result<String, String>),
+    /// A branch merged in (or stopped at conflicts).
+    Merged(Result<String, String>),
+    /// The merge, rebase … in progress was aborted.
+    Aborted(Result<String, String>),
 }
 
 /// What the app should do after input in the panel.
@@ -231,6 +235,24 @@ impl GitPanel {
         self.spawn(|r| GitResult::Synced(r.sync()));
     }
 
+    pub fn merge(&mut self, branch: String) {
+        self.busy = Some(format!("Merging “{branch}” …"));
+        self.spawn(move |r| GitResult::Merged(r.merge(&branch)));
+    }
+
+    pub fn abort(&mut self) {
+        self.busy = Some("Aborting …".into());
+        self.spawn(|r| GitResult::Aborted(r.abort()));
+    }
+
+    /// Files git reports as conflicted, and the operation in progress.
+    pub fn conflicts(&self) -> (usize, Option<wyven_git::Operation>) {
+        match &self.status {
+            Some(s) => (s.changes.iter().filter(|c| c.kind == ChangeKind::Conflict).count(), s.operation),
+            None => (0, None),
+        }
+    }
+
     pub fn branches(&self) {
         self.spawn(|r| GitResult::Branches(r.branches()));
     }
@@ -310,6 +332,8 @@ impl GitPanel {
                     (true, _) => GitAction::Menu(path, kind),
                     (false, 1) => GitAction::OpenFile(path),
                     (false, 2) => GitAction::Discard(path, kind),
+                    // A diff against the last commit does not help with conflicts.
+                    _ if kind == ChangeKind::Conflict => GitAction::OpenFile(path),
                     _ => GitAction::OpenDiff(path),
                 }
             }
@@ -339,7 +363,9 @@ impl GitPanel {
                         self.selected = self.selected.min(n - 1);
                     }
                 }
-                GitResult::Committed(_) | GitResult::Synced(_) | GitResult::Switched(_) | GitResult::Discarded(_) => self.busy = None,
+                GitResult::Committed(_) | GitResult::Synced(_) | GitResult::Switched(_) | GitResult::Discarded(_) | GitResult::Merged(_) | GitResult::Aborted(_) => {
+                    self.busy = None
+                }
                 _ => {}
             }
             out.push(r);
@@ -374,10 +400,6 @@ impl GitPanel {
         self.scroll = (self.scroll as isize + lines).clamp(0, max.max(0)) as usize;
     }
 
-    fn selected_path(&self) -> Option<String> {
-        self.status.as_ref()?.changes.get(self.selected).map(|c| c.path.clone())
-    }
-
     pub fn paste(&mut self, text: &str) {
         self.message.push_str(text.lines().next().unwrap_or(""));
     }
@@ -387,7 +409,11 @@ impl GitPanel {
         match event.key_without_modifiers() {
             Key::Named(NamedKey::Escape) => GitAction::Close,
             Key::Named(NamedKey::Enter) if ctrl => GitAction::Commit,
-            Key::Named(NamedKey::Enter) => self.selected_path().map_or(GitAction::None, GitAction::OpenDiff),
+            Key::Named(NamedKey::Enter) => match self.change(self.selected) {
+                Some((path, ChangeKind::Conflict)) => GitAction::OpenFile(path),
+                Some((path, _)) => GitAction::OpenDiff(path),
+                None => GitAction::None,
+            },
             Key::Named(NamedKey::ArrowDown) => {
                 self.move_selection(1);
                 GitAction::None
@@ -453,21 +479,34 @@ impl GitPanel {
                 set(&mut self.sync_buf, &mut self.keys[2], fs, &[(format!("⟳ {}", if sync.is_empty() { "Sync".into() } else { sync }), theme.panel_text)]);
                 // Shorter texts when the panel is narrow.
                 let cells = ((self.area.w - 2.0 * self.font.cell_w) / self.font.cell_w) as usize;
-                let (msg, color) = if self.message.is_empty() {
+                let (conflicts, operation) = self.conflicts();
+                let (msg, color) = if self.message.is_empty() && operation.is_some() {
+                    (if cells >= 30 { "Message (empty: git's own)" } else { "Message" }.to_string(), theme.panel_dim)
+                } else if self.message.is_empty() {
                     (if cells >= 30 { "Message (Ctrl+Enter commits)" } else { "Message" }.to_string(), theme.panel_dim)
                 } else {
                     (self.message.clone(), if focused { theme.tab_text_active } else { theme.panel_text })
                 };
                 set(&mut self.top, &mut self.keys[0], fs, &[(msg, color)]);
                 let n = self.change_count();
-                let label = match &self.busy {
-                    Some(b) => b.clone(),
-                    None if n == 0 => "Nothing to commit".into(),
-                    None if cells >= 20 => format!("✓ Commit {n} change{}", if n == 1 { "" } else { "s" }),
-                    None => format!("✓ Commit ({n})"),
+                let label = match (&self.busy, operation) {
+                    (Some(b), _) => b.clone(),
+                    (None, Some(_)) if conflicts > 0 => format!("⚠ {conflicts} file{} with conflicts", if conflicts == 1 { "" } else { "s" }),
+                    (None, Some(wyven_git::Operation::Rebase)) => "✓ Continue rebase".into(),
+                    (None, Some(op)) => format!("✓ Commit {}", op.label().to_lowercase()),
+                    (None, None) if n == 0 => "Nothing to commit".into(),
+                    (None, None) if cells >= 20 => format!("✓ Commit {n} change{}", if n == 1 { "" } else { "s" }),
+                    (None, None) => format!("✓ Commit ({n})"),
                 };
                 set(&mut self.commit_buf, &mut self.keys[3], fs, &[(label, theme.panel_text)]);
-                set(&mut self.heading_buf, &mut self.keys[4], fs, &[(format!("CHANGES  {n}"), theme.panel_dim)]);
+                let heading = match operation {
+                    Some(op) => vec![
+                        (format!("{} IN PROGRESS", op.label().to_uppercase()), theme.warning),
+                        (format!("  ·  CHANGES {n}  ·  Alt → g → x aborts"), theme.panel_dim),
+                    ],
+                    None => vec![(format!("CHANGES  {n}"), theme.panel_dim)],
+                };
+                set(&mut self.heading_buf, &mut self.keys[4], fs, &heading);
             }
         }
 
