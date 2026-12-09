@@ -85,7 +85,7 @@ fn node_pm(dir: &Path) -> &'static str {
 }
 
 /// The Python of a project: its virtual environment if it has one.
-fn python_exe(dir: &Path) -> String {
+pub fn python_exe(dir: &Path) -> String {
     for venv in [".venv", "venv", "env"] {
         let exe = if cfg!(windows) { dir.join(venv).join("Scripts").join("python.exe") } else { dir.join(venv).join("bin").join("python") };
         if exe.is_file() {

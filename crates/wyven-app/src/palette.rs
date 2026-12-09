@@ -132,6 +132,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
         ("Debug: Show Panel", "Alt d d", K(C::Debug(DebugCmd::ShowPanel))),
         ("Debug: Add Watch …", "Alt d w", K(C::Debug(DebugCmd::AddWatch))),
         ("Debug: Attach to Process …", "Alt d a", K(C::Debug(DebugCmd::Attach))),
+        ("Debug: Install Debugger for This Language", "Alt d i", K(C::Debug(DebugCmd::InstallAdapter))),
         ("Fold: Toggle Fold at Cursor", "Ctrl+M Ctrl+M", K(C::Fold(FoldCmd::Toggle))),
         ("Fold: Fold All / Unfold All", "Ctrl+M Ctrl+L", K(C::Fold(FoldCmd::ToggleAll))),
         ("Fold: Fold to Definitions", "Ctrl+M Ctrl+O", K(C::Fold(FoldCmd::Definitions))),

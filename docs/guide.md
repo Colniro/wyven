@@ -246,12 +246,18 @@ at the right edge switches between them; its × (or a middle click) ends one. Th
 has "Terminal: New / Close / Next / Previous Terminal". `˅` next to `+` picks a shell (PowerShell,
 Command Prompt, Git Bash, WSL); right-click a terminal in the list to rename, color or kill it.
 
-## Debugging (.NET)
+## Debugging (.NET, Python, JavaScript)
 
 `F5` builds and starts the project with netcoredbg (downloaded once into `%APPDATA%\Wyven`),
 `F9` toggles breakpoints, `F10` / `F11` / `Shift+F11` step, `Shift+F5` stops, `Ctrl+F5` runs
 without the debugger. The Debug panel shows variables, watches and the call stack; `Alt d a`
 attaches to a running process (for example Godot).
+
+In a `.py` or `.js` file, `F5` debugs that file instead: Python with debugpy (installed with
+pip, or the copy in VS Code's Python Debugger extension), JavaScript with js-debug, VS Code's own
+JavaScript debugger. The program runs in a console window of its own, so it can read input.
+`Alt d i` installs the missing one: `pip install debugpy` in a terminal, or js-debug downloaded
+from GitHub into `%APPDATA%\Wyven\js-debug`.
 
 ## AI suggestions
 

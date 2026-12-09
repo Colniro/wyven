@@ -18,6 +18,7 @@ mod config;
 mod ctxmenu;
 mod custom_keys;
 mod debug;
+mod debug_adapters;
 mod dock;
 mod diff_view;
 mod editor;
@@ -6838,6 +6839,7 @@ impl State {
                 let prompt = menu::Prompt::new(fs, self.ui_font, "Watch expression (Enter adds, Esc)", &prefill);
                 self.overlay = Overlay::Watch(prompt);
             }
+            D::InstallAdapter => self.install_debugger(),
             D::Attach => {
                 if self.debugger.active() {
                     self.show("A debug session is already running (Shift+F5 stops it).");
@@ -6859,9 +6861,52 @@ impl State {
         }
     }
 
-    /// F5 when nothing runs: picks the project, saves open files and starts the build.
+    /// Alt → d → i: debugpy with pip in a terminal, js-debug downloaded in the background.
+    fn install_debugger(&mut self) {
+        let path = self.editor().doc.path().map(Path::to_path_buf);
+        match path.as_deref().and_then(debug_adapters::ScriptKind::for_path) {
+            Some(debug_adapters::ScriptKind::Python) => {
+                let dir = path.as_deref().and_then(Path::parent).unwrap_or(Path::new(".")).to_path_buf();
+                let python = tasks::python_exe(&dir);
+                let shell = tasks::Shell::of(&self.terminal.shell);
+                let program = if shell == tasks::Shell::PowerShell && python.contains(['\\', '/']) { format!("& '{python}'") } else { python };
+                if self.terminal.count() == 0 {
+                    self.toggle_terminal_on();
+                } else {
+                    self.new_terminal();
+                }
+                if let Some(t) = self.terminal.term() {
+                    t.write(format!("{program} -m pip install debugpy\r").into_bytes());
+                }
+                self.show("Installing debugpy … then F5 debugs Python files");
+            }
+            Some(debug_adapters::ScriptKind::Node) => {
+                self.debugger.install_js_debug();
+                self.show("Downloading the JavaScript debugger (js-debug) from GitHub …");
+            }
+            None => self.show("Open a Python or JavaScript file first (the .NET debugger is netcoredbg, see the guide)"),
+        }
+    }
+
+    /// F5 when nothing runs: a Python or JavaScript file runs under its debugger; otherwise
+    /// picks the .NET project, saves open files and starts the build.
     fn start_debugging(&mut self, run_only: bool) {
         let active_path = self.editor().doc.path().map(Path::to_path_buf);
+        if let Some(file) = active_path.clone()
+            && let Some(kind) = debug_adapters::ScriptKind::for_path(&file)
+        {
+            if run_only {
+                // Ctrl+F5: just run it, like ▶.
+                self.run_current();
+                return;
+            }
+            self.save_all(false);
+            let bps = self.all_breakpoints();
+            self.debugger.start_script(kind, file, bps);
+            self.show(format!("Starting the {} debugger …", kind.label()));
+            self.show_debug_panel(false);
+            return;
+        }
         let Some(root) = self
             .active_root()
             .or_else(|| active_path.as_deref().and_then(Path::parent).map(Path::to_path_buf))

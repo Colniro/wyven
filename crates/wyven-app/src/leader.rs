@@ -173,6 +173,7 @@ const DEBUG: &[Item] = &[
     item('b', "toggle breakpoint (F9)", Run(Command::Debug(DebugCmd::ToggleBreakpoint))),
     item('w', "add watch", Run(Command::Debug(DebugCmd::AddWatch))),
     item('a', "attach to process", Run(Command::Debug(DebugCmd::Attach))),
+    item('i', "install debugger (Python, JavaScript)", Run(Command::Debug(DebugCmd::InstallAdapter))),
 ];
 
 const JUMP: &[Item] = &[
