@@ -41,6 +41,7 @@ mod search_panel;
 mod settings;
 mod settings_page;
 mod tasks;
+mod tools;
 mod welcome;
 mod servers;
 mod snippets;
@@ -108,6 +109,7 @@ enum UserEvent {
     Claude,
     Update,
     Task,
+    Tools,
 }
 
 /// Startup profiling: logs elapsed time and RAM after each startup stage.
@@ -546,6 +548,12 @@ struct State {
     lsp_failed: HashSet<lsp::ServerKind>,
     /// A language server being installed in a terminal (looked for until it is there).
     lsp_install_pending: Option<(lsp::ServerKind, Instant, Instant)>,
+    /// Formatters and linters (Prettier, Ruff, Black, ESLint).
+    tools: tools::Tools,
+    /// Files whose language-server formatting should be saved when it arrives.
+    format_then_save: HashSet<PathBuf>,
+    /// Files linted since they were opened.
+    linted: HashSet<PathBuf>,
     completion: Option<completion::Completion>,
     tooltip: Option<completion::Tooltip>,
     /// Where and since when the mouse rests (for hover info).
@@ -1042,6 +1050,7 @@ impl ApplicationHandler<UserEvent> for App {
                 UserEvent::Git => state.git_poll(),
                 UserEvent::Debug => state.debug_poll(),
                 UserEvent::Task => state.task_poll(),
+                UserEvent::Tools => state.tools_poll(),
                 UserEvent::Ai => state.ai_poll(),
                 UserEvent::Claude => state.claude_poll(),
                 UserEvent::Update => {
@@ -1320,6 +1329,11 @@ impl State {
             let _ = git_proxy.send_event(UserEvent::Git);
         });
 
+        let mut tools = tools::Tools::default();
+        let tools_proxy = proxy.clone();
+        tools.set_wake(Arc::new(move || {
+            let _ = tools_proxy.send_event(UserEvent::Tools);
+        }));
         let mut state = Self {
             window,
             renderer,
@@ -1424,6 +1438,9 @@ impl State {
             servers: HashMap::new(),
             lsp_failed: HashSet::new(),
             lsp_install_pending: None,
+            tools,
+            format_then_save: HashSet::new(),
+            linted: HashSet::new(),
             completion: None,
             tooltip: None,
             hover_rest: None,
@@ -3380,6 +3397,75 @@ impl State {
 
     fn save(&mut self) {
         self.save_with(true);
+        if self.settings.editor.format_on_save && self.editor().doc.path().is_some() && !self.editor().doc.is_dirty() {
+            self.request_format(true);
+        }
+    }
+
+    /// Saves tab `i` without a message (after its formatting arrived).
+    fn save_tab_quietly(&mut self, i: usize) {
+        let was = self.active;
+        self.active = i;
+        self.save_with(false);
+        self.active = was;
+    }
+
+    /// Runs the linter of a tab's file in the background (nothing without one).
+    fn lint_tab(&mut self, i: usize) {
+        if !self.settings.editor.lint {
+            return;
+        }
+        let t = &self.tabs[i];
+        if let Some(path) = t.doc.path() {
+            self.tools.lint(path, t.doc.text().to_string());
+        }
+    }
+
+    /// Formatted text and lint findings from the background.
+    fn tools_poll(&mut self) {
+        for msg in self.tools.poll() {
+            match msg {
+                tools::ToolMsg::Formatted { path, version, result, then_save, tool } => {
+                    let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path.as_path())) else { continue };
+                    let text = match result {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.show(e);
+                            continue;
+                        }
+                    };
+                    let ed = &mut self.tabs[i];
+                    if ed.doc.version() != version {
+                        continue; // typed meanwhile: the result is for an older text
+                    }
+                    match tools::minimal_change(&ed.doc.text().to_string(), &text) {
+                        None => {
+                            if !then_save {
+                                self.show(format!("Already formatted ({tool})"));
+                            }
+                        }
+                        Some((start, end, text)) => {
+                            ed.doc.apply_changes(vec![wyven_buffer::Change { start, end, text }]);
+                            ed.after_edit();
+                            let version = self.tabs[i].doc.version();
+                            for server in self.servers.values_mut() {
+                                server.changed(&path, version);
+                            }
+                            if then_save {
+                                self.save_tab_quietly(i);
+                            }
+                            self.show(format!("Formatted with {tool}"));
+                        }
+                    }
+                }
+                tools::ToolMsg::Linted { path, diagnostics } => {
+                    self.tools.lint.insert(path.clone(), diagnostics);
+                    self.apply_diagnostics(&path);
+                    self.refresh_problems();
+                }
+            }
+        }
+        self.window.request_redraw();
     }
 
     /// Saves the active file; `report`: say so in the status bar (not for auto save).
@@ -3402,6 +3488,7 @@ impl State {
                 let is_settings = ed.doc.path().is_some() && ed.doc.path() == settings::path().as_deref();
                 let is_keymap = ed.doc.path().is_some() && ed.doc.path() == custom_keys::path().as_deref();
                 let is_snippets = ed.doc.path().is_some_and(snippets::UserSnippets::is_snippet_file);
+                self.lint_tab(self.active);
                 if report {
                     self.show(format!("{name} saved"));
                 }
@@ -3956,6 +4043,16 @@ impl State {
                 server.open(path, t.doc.text().to_string(), t.doc.version());
             }
         }
+        // Linters look at each file once when it opens (and after every save).
+        let new: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].doc.path().is_some_and(|p| !self.linted.contains(p)))
+            .collect();
+        for i in new {
+            if let Some(p) = self.tabs[i].doc.path() {
+                self.linted.insert(p.to_path_buf());
+            }
+            self.lint_tab(i);
+        }
     }
 
     /// Installs the language server of the active file's language in a new terminal.
@@ -4175,13 +4272,28 @@ impl State {
         }
     }
 
-    fn request_format(&mut self) {
-        if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Formatting needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+    /// Formats the active file: with Prettier / Ruff / Black when installed, else with the
+    /// language server. `then_save`: save once the formatting is in (format on save; quiet when
+    /// nothing can format the file).
+    fn request_format(&mut self, then_save: bool) {
+        let ed = &self.tabs[self.active];
+        if let Some(path) = ed.doc.path()
+            && self.tools.format(path, ed.doc.text().to_string(), ed.doc.version(), then_save)
+        {
+            return;
+        }
+        let has_server = self.tabs[self.active].lsp_kind().is_some_and(|k| self.servers.contains_key(&k));
+        if !has_server {
+            if !then_save {
+                let lang = self.editor().language_name();
+                self.show(format!("Nothing formats {lang} files: install its language server (Alt → c → i), Prettier (web) or Ruff/Black (Python)"));
+            }
             return;
         }
         if !self.lsp_ready() {
-            self.show("The language server is still loading the project …");
+            if !then_save {
+                self.show("The language server is still loading the project …");
+            }
             return;
         }
         self.lsp_sync_active();
@@ -4189,6 +4301,9 @@ impl State {
         let spaces = ed.doc.indent_unit != "\t";
         if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
             server.format(path, ed.doc.version(), ed.doc.tab_width, spaces);
+            if then_save {
+                self.format_then_save.insert(path.to_path_buf());
+            }
         }
     }
 
@@ -4362,6 +4477,9 @@ impl State {
                     for server in self.servers.values_mut() {
                         server.changed(&path, version);
                     }
+                    if self.format_then_save.remove(&path) && n > 0 {
+                        self.save_tab_quietly(i);
+                    }
                     self.show(if n == 0 { "Already formatted".to_string() } else { "Formatted".to_string() });
                 }
             }
@@ -4370,21 +4488,20 @@ impl State {
     }
 
     /// Converts the server's problem list for a file into ranges in its tab.
-    /// All diagnostics of the language servers into the Problems panel.
+    /// All diagnostics of the language servers and linters into the Problems panel.
     fn refresh_problems(&mut self) {
         let mut list = Vec::new();
-        for server in self.servers.values() {
-            for (path, diags) in &server.diagnostics {
-                for d in diags.iter().filter(|d| d.severity <= 2) {
-                    list.push(problems::Problem {
-                        path: path.clone(),
-                        line: d.start["line"].as_u64().unwrap_or(0) as usize,
-                        col: d.start["character"].as_u64().unwrap_or(0) as usize,
-                        severity: d.severity,
-                        message: if d.code.is_empty() { d.message.clone() } else { format!("{}: {}", d.code, d.message) },
-                        from_build: false,
-                    });
-                }
+        let lint = self.tools.lint.iter();
+        for (path, diags) in self.servers.values().flat_map(|s| s.diagnostics.iter()).chain(lint) {
+            for d in diags.iter().filter(|d| d.severity <= 2) {
+                list.push(problems::Problem {
+                    path: path.clone(),
+                    line: d.start["line"].as_u64().unwrap_or(0) as usize,
+                    col: d.start["character"].as_u64().unwrap_or(0) as usize,
+                    severity: d.severity,
+                    message: if d.code.is_empty() { d.message.clone() } else { format!("{}: {}", d.code, d.message) },
+                    from_build: false,
+                });
             }
         }
         self.problems.set_lsp(list);
@@ -4558,7 +4675,8 @@ impl State {
 
     fn apply_diagnostics(&mut self, path: &Path) {
         self.ask_auto_import(path);
-        let list = self.servers.values().find_map(|s| s.diagnostics.get(path).cloned()).unwrap_or_default();
+        let mut list = self.servers.values().find_map(|s| s.diagnostics.get(path).cloned()).unwrap_or_default();
+        list.extend(self.tools.lint.get(path).cloned().unwrap_or_default());
         if let Some(t) = self.tabs.iter_mut().find(|t| t.doc.path() == Some(path)) {
             let rope = t.doc.text();
             t.diagnostics = list
@@ -7668,7 +7786,7 @@ impl State {
             }
             Command::Format => {
                 follow_cursor = false;
-                self.request_format();
+                self.request_format(false);
             }
             Command::Find { replace } => {
                 follow_cursor = false;

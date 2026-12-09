@@ -159,6 +159,13 @@ gopls (Go), Eclipse JDT LS (Java, also the copy in VS Code's Red Hat Java extens
 Studio's clangd). A missing one is reported once when you open a file; `Alt c i` installs it in a
 terminal (npm servers into `%APPDATA%\Wyven\servers`, `rustup`, `go install`, `winget` for
 LLVM) and it starts by itself when it is there. `Alt c s` restarts the server of the open file.
+**Formatting and linters.** `Ctrl+K Ctrl+D` formats with Prettier (when the project has it in
+`node_modules` or a Prettier config), Ruff or Black for Python, else with the language server.
+`format_on_save = true` (settings page: *Format on save*) formats on `Ctrl+S`. Ruff (Python) and
+ESLint (JavaScript/TypeScript projects that have it) check each file when it opens and on every
+save, with the text as it is in the editor; their findings show like the language server's
+errors (`lint = false` switches them off).
+
 Your own server for any language, or switching one off, goes into `settings.toml`:
 
 ```toml

@@ -71,6 +71,12 @@ word_wrap = false
 inlay_hints = true
 # "3 references" above classes and methods; a click lists them (Alt → v → l)
 code_lens = true
+# Ctrl+S formats the file first: Prettier (when the project has it), Ruff or Black for Python,
+# else the language server (Alt → c → f formats any time)
+format_on_save = false
+# Ruff (Python) and ESLint (JavaScript/TypeScript, when the project has it) check files when they
+# are opened and saved; their findings show like the language server's
+lint = true
 
 [ui]
 # Size of the interface font (explorer, tabs, status bar) relative to the code font
@@ -241,6 +247,8 @@ pub struct EditorSettings {
     pub word_wrap: bool,
     pub inlay_hints: bool,
     pub code_lens: bool,
+    pub format_on_save: bool,
+    pub lint: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -274,7 +282,7 @@ impl Default for FontSettings {
 
 impl Default for EditorSettings {
     fn default() -> Self {
-        Self { tab_width: 4, indent: "spaces".into(), auto_complete: true, auto_save: true, auto_close: true, hints_delay_ms: 4000, brace_new_line: "csharp".into(), bracket_colors: true, colored_comments: true, runtime_checks: true, auto_usings: true, indent_guides: true, color_preview: true, auto_save_delay_ms: 1000, hover: true, minimap: "blocks".into(), sticky_scroll: true, word_wrap: false, inlay_hints: true, code_lens: true }
+        Self { tab_width: 4, indent: "spaces".into(), auto_complete: true, auto_save: true, auto_close: true, hints_delay_ms: 4000, brace_new_line: "csharp".into(), bracket_colors: true, colored_comments: true, runtime_checks: true, auto_usings: true, indent_guides: true, color_preview: true, auto_save_delay_ms: 1000, hover: true, minimap: "blocks".into(), sticky_scroll: true, word_wrap: false, inlay_hints: true, code_lens: true, format_on_save: false, lint: true }
     }
 }
 
