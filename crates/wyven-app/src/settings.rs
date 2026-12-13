@@ -89,6 +89,8 @@ show_metrics = false
 compact = false
 # Font of the interface (tabs, explorer, menus, status bar); "" = the code font
 font_family = "Segoe UI"
+# Short movements: popups, the compact side bar, smooth wheel scrolling (about 100 ms)
+animations = true
 
 [ai]
 # AI suggestions while typing (Tab accepts, Ctrl+→ one word, Esc dismisses).
@@ -265,6 +267,8 @@ pub struct UiSettings {
     pub compact: bool,
     /// Font of the interface (tabs, explorer, menus, status bar); empty = the code font.
     pub font_family: String,
+    /// Short movements (popups, the compact side bar, wheel scrolling); never while typing.
+    pub animations: bool,
 }
 
 impl Default for Settings {
@@ -296,7 +300,7 @@ impl Default for EditorSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false, compact: false, font_family: "Segoe UI".into() }
+        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false, compact: false, font_family: "Segoe UI".into(), animations: true }
     }
 }
 

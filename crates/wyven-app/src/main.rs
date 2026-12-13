@@ -101,6 +101,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long the mouse rests on a header button before its tooltip shows.
 const HEADER_TIP_DELAY: Duration = Duration::from_millis(700);
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
+/// How long popups and the compact side bar take to glide in.
+const ANIM_POPUP_MS: u64 = 90;
+const ANIM_PEEK_MS: u64 = 120;
 const LEADER_POPUP_DELAY: Duration = Duration::from_millis(300);
 const CONFIRM_TIME: Duration = Duration::from_secs(3);
 const HOVER_DELAY: Duration = Duration::from_millis(600);
@@ -324,6 +327,26 @@ fn tab_bar_labels(tabs: &[EditorView], active: usize, theme: &Theme, lead: &str,
         spans.push(start..at);
     }
     (labels, spans)
+}
+
+/// Moves everything of one layer (for an animation), clip rectangles included.
+fn shift_layer(cards: &mut [RoundRect], quads: &mut [Quad], text: &mut [TextBlock<'_>], dx: f32, dy: f32) {
+    for c in cards.iter_mut() {
+        c.x += dx;
+        c.y += dy;
+    }
+    for q in quads.iter_mut() {
+        q.x += dx;
+        q.y += dy;
+    }
+    let (ix, iy) = (dx as i32, dy as i32);
+    for t in text.iter_mut() {
+        t.x += dx;
+        t.y += dy;
+        if let Some(c) = &mut t.clip {
+            *c = [c[0] + ix, c[1] + iy, c[2] + ix, c[3] + iy];
+        }
+    }
 }
 
 /// The screen x range of each byte range in a shaped line (its first glyph to its last).
@@ -691,6 +714,13 @@ struct State {
     peek_focus_was: bool,
     /// The mouse left the window (its last position stays in `mouse`).
     mouse_outside: bool,
+    /// Animations: when the current popup and the floated-in side bar appeared, and the wheel
+    /// scrolling still to do (pixels) with the time of the last step.
+    anim_overlay: Option<Instant>,
+    anim_overlay_kind: Option<std::mem::Discriminant<Overlay>>,
+    anim_peek: Option<Instant>,
+    wheel_left: f32,
+    wheel_last: Instant,
     last_escape: Option<Instant>,
     split: Option<Split>,
     /// Shortcuts from keymap.toml.
@@ -1191,6 +1221,9 @@ impl ApplicationHandler<UserEvent> for App {
             state.window.request_redraw();
         }
         let mut wake = state.next_stats;
+        if state.animating() {
+            state.window.request_redraw();
+        }
         state.explorer_disk_tick(now);
         if let Some(due) = state.alert.due() {
             if now >= due {
@@ -1566,6 +1599,11 @@ impl State {
             peek_key: false,
             peek_focus_was: false,
             mouse_outside: true,
+            anim_overlay: None,
+            anim_overlay_kind: None,
+            anim_peek: None,
+            wheel_left: 0.0,
+            wheel_last: Instant::now(),
             last_escape: None,
             split: None,
             custom_keys: custom_keys::CustomKeys::default(),
@@ -1928,6 +1966,47 @@ impl State {
         self.dock_changed();
     }
 
+    /// Advances what moves: the wheel scrolling still to do, and notes a popup that just opened.
+    fn step_animations(&mut self) {
+        let now = Instant::now();
+        if self.wheel_left != 0.0 {
+            let dt = now.duration_since(self.wheel_last).as_secs_f32();
+            self.wheel_last = now;
+            // Closes in exponentially: about 95 % after 100 ms.
+            let mut step = self.wheel_left * (1.0 - (-dt / 0.033).exp());
+            if (self.wheel_left - step).abs() < 0.5 {
+                step = self.wheel_left;
+            }
+            self.wheel_left -= step;
+            self.editor_mut().scroll_pixels(step);
+        }
+        let kind = (!matches!(self.overlay, Overlay::None)).then(|| std::mem::discriminant(&self.overlay));
+        if kind != self.anim_overlay_kind {
+            self.anim_overlay_kind = kind;
+            self.anim_overlay = kind.map(|_| now);
+        }
+    }
+
+    /// An animation is underway (another frame is needed).
+    fn animating(&self) -> bool {
+        let running = |t: Option<Instant>, ms: u64| t.is_some_and(|t| t.elapsed() < Duration::from_millis(ms));
+        self.settings.ui.animations
+            && (self.wheel_left != 0.0
+                || running(self.anim_overlay, ANIM_POPUP_MS)
+                || running(self.anim_peek, ANIM_PEEK_MS)
+                || running(self.alert.since(), ANIM_POPUP_MS))
+    }
+
+    /// Progress 0…1 of an animation that started at `since` (eased out), 1 when off.
+    fn anim_progress(&self, since: Option<Instant>, ms: u64) -> f32 {
+        if !self.settings.ui.animations {
+            return 1.0;
+        }
+        let Some(t) = since else { return 1.0 };
+        let p = (t.elapsed().as_secs_f32() * 1000.0 / ms as f32).clamp(0.0, 1.0);
+        1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p)
+    }
+
     /// Compact mode: `x` is over the floated-in side bar.
     fn in_peek(&self, x: f32) -> bool {
         self.layout.peek.is_some_and(|r| x >= r.x && x < r.x + r.w)
@@ -1980,6 +2059,7 @@ impl State {
             return;
         }
         self.peek = want;
+        self.anim_peek = want.then(Instant::now);
         if !want {
             self.peek_key = false;
             if focus_left {
@@ -4107,6 +4187,8 @@ impl State {
     // ----- keyboard -----
 
     fn key_event(&mut self, event: &KeyEvent) {
+        // Typing never waits for an animation: wheel scrolling still underway stops.
+        self.wheel_left = 0.0;
         let key = event.key_without_modifiers();
         if event.state == ElementState::Released {
             match key {
@@ -9434,9 +9516,20 @@ impl State {
                 MouseScrollDelta::LineDelta(x, y) => (x * 3.0 * self.font.cell_w, y * 3.0 * lh),
                 MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
             };
-            let ed = self.editor_mut();
-            ed.scroll_pixels(-py);
-            ed.scroll_x_by(-px);
+            // Whole wheel notches glide (about 100 ms); a touchpad's small steps follow at once.
+            let notch = matches!(delta, MouseScrollDelta::LineDelta(_, y) if y.abs() >= 1.0);
+            if notch && self.settings.ui.animations {
+                if self.wheel_left == 0.0 {
+                    self.wheel_last = Instant::now();
+                }
+                self.wheel_left -= py;
+                self.editor_mut().scroll_x_by(-px);
+            } else {
+                self.wheel_left = 0.0;
+                let ed = self.editor_mut();
+                ed.scroll_pixels(-py);
+                ed.scroll_x_by(-px);
+            }
             self.window.request_redraw();
             return;
         }
@@ -9727,6 +9820,7 @@ impl State {
         // Compact mode: a side panel that got the focus from the keyboard floats in (first,
         // so the panels are laid out for it before they prepare their text).
         self.update_peek();
+        self.step_animations();
         // The peek belongs to one tab and one version of its text.
         if self.git_peek.as_ref().is_some_and(|p| p.tab != self.active || self.tabs.get(p.tab).map(|t| t.doc.version()) != Some(p.version)) {
             self.git_peek = None;
@@ -9888,6 +9982,10 @@ impl State {
         let theme = &self.theme;
         let scale = self.renderer.scale_factor();
         let l = self.layout.clone();
+        // How far the animations are (1 = in place).
+        let pop = 1.0 - self.anim_progress(self.anim_overlay, ANIM_POPUP_MS);
+        let peek_left = 1.0 - self.anim_progress(self.anim_peek, ANIM_PEEK_MS);
+        let alert_left = 1.0 - self.anim_progress(self.alert.since(), ANIM_POPUP_MS);
         let mut under = Vec::with_capacity(64);
         if self.zen {
             let (w, h) = self.renderer.size();
@@ -10307,8 +10405,19 @@ impl State {
             let top = l.tabs.y + l.tabs.h * 0.5;
             self.palette.draw(theme, self.ui_font, s.w, top, scale, &mut overlay, &mut overlay_text);
         }
-        self.alert.draw(theme, self.ui_font, s.w, s.y, scale, &mut overlay_cards, &mut overlay_text);
+        let lift = alert_left * 16.0 * scale;
+        self.alert.draw(theme, self.ui_font, s.w, s.y, scale, lift, &mut overlay_cards, &mut overlay_text);
 
+        // Animations: a popup that just opened glides the last few pixels down into place, the
+        // compact side bar slides in from the left edge.
+        if pop > 0.0 {
+            shift_layer(&mut overlay_cards, &mut overlay, &mut overlay_text, 0.0, -(pop * 6.0 * scale).round());
+        }
+        if let Some(r) = l.peek {
+            if peek_left > 0.0 {
+                shift_layer(&mut float_cards, &mut float, &mut float_text, -(peek_left * r.w).round(), 0.0);
+            }
+        }
         let scene = Scene {
             background: if self.zen { theme.background } else { theme.frame },
             cards: &cards,

@@ -253,6 +253,11 @@ The interface (tabs, explorer, panel headers, menus, status bar) uses **Segoe UI
 terminal and input fields keep the code font. `[ui] font_family` picks another interface font
 (empty = the code font). On a touchpad the editor scrolls by pixels, not whole lines.
 
+Short **animations** (about 100 ms): popups glide into place, the compact side bar slides in,
+the mouse wheel scrolls smoothly (a notch still ends exactly three lines further) and an error
+card rises from the status bar. A key press stops wheel scrolling still underway, so typing
+never waits. `[ui] animations = false` turns them off.
+
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open
 them (folders join the workspace). Closing the window with unsaved files asks: save all and close,

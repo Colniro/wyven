@@ -45,6 +45,11 @@ impl Alert {
         self.since = Some(Instant::now());
     }
 
+    /// When the card appeared (for its entrance).
+    pub fn since(&self) -> Option<Instant> {
+        self.since
+    }
+
     pub fn visible(&self) -> bool {
         self.since.is_some_and(|t| t.elapsed() < SHOW_TIME)
     }
@@ -71,12 +76,15 @@ impl Alert {
         right: f32,
         bottom: f32,
         scale: f32,
+        lift: f32,
         cards: &mut Vec<RoundRect>,
         text: &mut Vec<TextBlock<'a>>,
     ) {
         if !self.visible() {
             return;
         }
+        // `lift`: still on its way up (its entrance), in pixels below its place.
+        let bottom = bottom + lift;
         let lines = self.buffer.layout_runs().count().max(1) as f32;
         let pad = (ui.cell_w * 1.5).round();
         let w = (self.width + 2.0 * pad).round();
