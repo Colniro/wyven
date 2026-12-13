@@ -421,6 +421,8 @@ pub struct EditorView {
     fold_buf: Buffer,
     /// Breakpoint lines (0-based, sorted).
     breakpoints: Vec<usize>,
+    /// Breakpoints with a condition or log message, by line (the others are plain).
+    bp_extra: std::collections::BTreeMap<usize, crate::debug::Bp>,
     /// Line where the debugger is paused.
     debug_line: Option<usize>,
     /// Bumped when breakpoints, the debug line or the AI suggestion change.
@@ -623,6 +625,7 @@ impl EditorView {
             gutter_hover: false,
             fold_buf,
             breakpoints: Vec::new(),
+            bp_extra: std::collections::BTreeMap::new(),
             debug_line: None,
             marks_gen: 0,
             mark_buf,
@@ -1542,9 +1545,40 @@ impl EditorView {
         lines.sort_unstable();
         lines.dedup();
         if lines != self.breakpoints {
+            self.bp_extra.retain(|l, _| lines.binary_search(l).is_ok());
             self.breakpoints = lines;
             self.marks_gen += 1;
         }
+    }
+
+    /// All breakpoints with their conditions and messages.
+    pub fn breakpoint_specs(&self) -> Vec<crate::debug::Bp> {
+        self.breakpoints.iter().map(|&l| self.bp_extra.get(&l).cloned().unwrap_or_else(|| crate::debug::Bp::at(l))).collect()
+    }
+
+    pub fn set_breakpoint_specs(&mut self, bps: Vec<crate::debug::Bp>) {
+        self.set_breakpoints(bps.iter().map(|b| b.line).collect());
+        self.bp_extra = bps.into_iter().filter(|b| b.condition.is_some() || b.log.is_some()).map(|b| (b.line, b)).collect();
+        self.marks_gen += 1;
+    }
+
+    /// The breakpoint on `line`, if there is one.
+    pub fn breakpoint_at(&self, line: usize) -> Option<crate::debug::Bp> {
+        self.breakpoints.binary_search(&line).ok()?;
+        Some(self.bp_extra.get(&line).cloned().unwrap_or_else(|| crate::debug::Bp::at(line)))
+    }
+
+    /// Sets (adds or changes) the breakpoint on `bp.line`.
+    pub fn set_breakpoint(&mut self, bp: crate::debug::Bp) {
+        if let Err(i) = self.breakpoints.binary_search(&bp.line) {
+            self.breakpoints.insert(i, bp.line);
+        }
+        if bp.condition.is_some() || bp.log.is_some() {
+            self.bp_extra.insert(bp.line, bp);
+        } else {
+            self.bp_extra.remove(&bp.line);
+        }
+        self.marks_gen += 1;
     }
 
     /// F9 / click: adds or removes a breakpoint on `line`.
@@ -1573,12 +1607,14 @@ impl EditorView {
             return;
         }
         let mut lines = self.breakpoints.clone();
+        // Conditions and messages move with their line.
+        let mut extra: Vec<crate::debug::Bp> = self.bp_extra.values().cloned().collect();
         for e in edits {
             let (sr, or, nr) = (e.start_point.0, e.old_end_point.0, e.new_end_point.0);
             let delta = nr as isize - or as isize;
             // Text inserted at the very start of a line pushes that line down.
             let pushed = |l: usize| l == sr && sr == or && e.start_point.1 == 0 && nr > or;
-            for l in &mut lines {
+            for l in lines.iter_mut().chain(extra.iter_mut().map(|b| &mut b.line)) {
                 if *l > or || pushed(*l) {
                     *l = (*l as isize + delta) as usize;
                 } else if *l > sr {
@@ -1587,7 +1623,11 @@ impl EditorView {
                 }
             }
         }
+        self.bp_extra.clear();
         self.set_breakpoints(lines);
+        for b in extra {
+            self.bp_extra.entry(b.line).or_insert(b);
+        }
     }
 
     /// The line whose number was clicked (for toggling a breakpoint), if (x, y) is on a
@@ -2264,7 +2304,11 @@ impl EditorView {
             let mark = if self.debug_line == Some(line) {
                 ("\u{27a4}\n", theme.accent)
             } else if self.breakpoints.binary_search(&line).is_ok() {
-                ("\u{25cf}\n", theme.error)
+                match self.bp_extra.get(&line) {
+                    Some(b) if b.log.is_some() => ("\u{25c6}\n", theme.error),
+                    Some(_) => ("\u{25c9}\n", theme.error),
+                    None => ("\u{25cf}\n", theme.error),
+                }
             } else if self.lightbulb == Some(line) && line == current_line {
                 ("\u{1F4A1}\n", theme.warning)
             } else {

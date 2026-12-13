@@ -47,12 +47,54 @@ pub enum DebugCmd {
     ShowPanel,
     AddWatch,
     Attach,
-    /// Installs the debugger for the open file's language (debugpy, js-debug).
+    /// Installs the debugger for the open file's language (debugpy, js-debug, CodeLLDB, Delve).
     InstallAdapter,
+    /// A breakpoint that stops only when a condition holds (Alt → d → c).
+    ConditionalBreakpoint,
+    /// A breakpoint that writes a message instead of stopping (Alt → d → l).
+    Logpoint,
 }
 
-/// Breakpoints by file: 0-based lines.
-pub type Breakpoints = BTreeMap<PathBuf, Vec<usize>>;
+/// A breakpoint: 0-based line, and optionally a condition (`i > 5`) or a log message
+/// (`i is {i}`: a logpoint, which does not stop).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bp {
+    pub line: usize,
+    pub condition: Option<String>,
+    pub log: Option<String>,
+}
+
+impl Bp {
+    pub fn at(line: usize) -> Self {
+        Self { line, ..Self::default() }
+    }
+
+    /// The gutter and panel mark: ● plain, ◉ conditional, ◆ logpoint.
+    pub fn mark(&self) -> &'static str {
+        if self.log.is_some() {
+            "\u{25c6}"
+        } else if self.condition.is_some() {
+            "\u{25c9}"
+        } else {
+            "\u{25cf}"
+        }
+    }
+
+    /// The breakpoint for `setBreakpoints`.
+    pub fn to_dap(&self) -> Value {
+        let mut b = json!({ "line": self.line + 1 });
+        if let Some(c) = &self.condition {
+            b["condition"] = json!(c);
+        }
+        if let Some(m) = &self.log {
+            b["logMessage"] = json!(m);
+        }
+        b
+    }
+}
+
+/// Breakpoints by file.
+pub type Breakpoints = BTreeMap<PathBuf, Vec<Bp>>;
 
 const HOOK_PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -105,8 +147,8 @@ enum Msg {
     Built(Result<Launch, String>),
     /// A script's adapter is running (or why not).
     Prepared(Result<Prepared, String>),
-    /// js-debug downloaded (its version) or why not.
-    Installed(Result<String, String>),
+    /// An adapter installed (the message to show).
+    Installed(String),
     /// A message from the adapter connection with this id.
     Dap(u64, Incoming),
 }
@@ -173,6 +215,8 @@ pub enum DebugAction {
     Hover { text: String, x: f32, y: f32 },
     /// The session ended.
     Ended,
+    /// Text from the program or a logpoint (for Problems → Output).
+    Output(String),
 }
 
 /// Rows of the panel.
@@ -183,7 +227,7 @@ enum Row {
     Var(usize),
     Watch(usize),
     Frame(usize),
-    Breakpoint(PathBuf, usize),
+    Breakpoint(PathBuf, Bp),
 }
 
 /// What the app should do after input in the panel.
@@ -436,6 +480,25 @@ impl Debugger {
                         Err(e)
                     }
                 }),
+                ScriptKind::Rust | ScriptKind::Native => (|| {
+                    let lldb = da::codelldb_exe().ok_or("The Rust/C/C++ debugger (CodeLLDB) is not installed: Alt → d → i installs it")?;
+                    let (exe, cwd, language) = if kind == ScriptKind::Rust {
+                        let (exe, root) = da::build_rust(&file)?;
+                        (exe, root, "rust")
+                    } else {
+                        (da::build_native(&file)?, dir.clone(), if file.extension().is_some_and(|e| e == "c") { "c" } else { "cpp" })
+                    };
+                    let client = Client::spawn_with_env(&lldb, &[], &cwd, &[], sink).map_err(|e| format!("CodeLLDB does not start: {e}"))?;
+                    Ok(Prepared { id, client, server: None, launch: da::lldb_launch(&exe, &cwd, language) })
+                })(),
+                ScriptKind::Go => da::start_dlv(&dir).and_then(|(mut child, addr)| match da::connect_when_ready(&addr, sink) {
+                    // Kept to be stopped at the end; no address: Delve starts no child sessions.
+                    Ok(client) => Ok(Prepared { id, client, server: Some((child, String::new())), launch: da::go_launch(&file) }),
+                    Err(e) => {
+                        let _ = child.kill();
+                        Err(e)
+                    }
+                }),
             };
             let _ = tx.send(Msg::Prepared(result));
             if let Some(w) = wake {
@@ -444,11 +507,23 @@ impl Debugger {
         });
     }
 
-    /// Alt → d → i for JavaScript: downloads js-debug in the background.
-    pub fn install_js_debug(&mut self) {
+    /// Alt → d → i for JavaScript, Rust, C/C++ and Go: downloads js-debug or CodeLLDB, or
+    /// installs Delve, in the background.
+    pub fn install(&mut self, kind: ScriptKind) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Installed(da::install_js_debug()));
+            let name = kind.adapter_name();
+            let result = match kind {
+                ScriptKind::Node => da::install_js_debug(),
+                ScriptKind::Rust | ScriptKind::Native => da::install_codelldb(),
+                ScriptKind::Go => da::install_delve(),
+                ScriptKind::Python => Err("use pip install debugpy".into()),
+            };
+            let msg = match result {
+                Ok(v) => format!("{name} {v} installed: F5 debugs {} files", kind.label()),
+                Err(e) => format!("{name} could not be installed: {e}"),
+            };
+            let _ = tx.send(Msg::Installed(msg));
             if let Some(w) = wake {
                 w();
             }
@@ -522,20 +597,20 @@ impl Debugger {
         }
     }
 
-    /// Breakpoints of one file changed (F9, click, edits).
-    pub fn set_breakpoints(&mut self, path: &Path, lines: &[usize]) {
-        if lines.is_empty() {
+    /// Breakpoints of one file changed (F9, click, edits, conditions).
+    pub fn set_breakpoints(&mut self, path: &Path, bps: &[Bp]) {
+        if bps.is_empty() {
             self.breakpoints.remove(path);
         } else {
-            self.breakpoints.insert(path.to_path_buf(), lines.to_vec());
+            self.breakpoints.insert(path.to_path_buf(), bps.to_vec());
         }
         if self.configured {
-            self.send_breakpoints(path, lines);
+            self.send_breakpoints(path, bps);
         }
     }
 
-    fn send_breakpoints(&mut self, path: &Path, lines: &[usize]) {
-        let bps: Vec<Value> = lines.iter().map(|l| json!({ "line": l + 1 })).collect();
+    fn send_breakpoints(&mut self, path: &Path, bps: &[Bp]) {
+        let bps: Vec<Value> = bps.iter().map(Bp::to_dap).collect();
         self.request(
             "setBreakpoints",
             json!({ "source": { "path": windows_path(path) }, "breakpoints": bps }),
@@ -622,10 +697,7 @@ impl Debugger {
                     self.use_client(p.id, p.client);
                     self.phase = Phase::Starting;
                 }
-                Msg::Installed(r) => out.push(DebugAction::Message(match r {
-                    Ok(v) => format!("JavaScript debugger (js-debug {v}) installed: F5 debugs .js files"),
-                    Err(e) => format!("js-debug could not be installed: {e}"),
-                })),
+                Msg::Installed(msg) => out.push(DebugAction::Message(msg)),
                 Msg::Dap(id, incoming) if id == self.client_id => self.handle(incoming, &mut out),
                 Msg::Dap(id, incoming) if self.parent.as_ref().is_some_and(|p| p.0 == id) => self.handle_parent(incoming, &mut out),
                 Msg::Dap(..) => {} // an old connection
@@ -665,14 +737,17 @@ impl Debugger {
                                 w.value = format!("⚠ {e}");
                             }
                         }
-                        Pending::Hover { .. } | Pending::Ignore => log::debug!("dap {command} failed: {e}"),
+                        // Answers for a stop that is already over (the program went on) fail: no news.
+                        Pending::Hover { .. } | Pending::Ignore | Pending::Scopes | Pending::Variables { .. } => {
+                            log::debug!("dap {command} failed: {e}")
+                        }
                         _ => out.push(DebugAction::Message(format!("Debugger: {command} failed: {e}"))),
                     },
                 }
             }
             Incoming::Event { event, body } => match event.as_str() {
                 "initialized" => {
-                    let all: Vec<(PathBuf, Vec<usize>)> =
+                    let all: Vec<(PathBuf, Vec<Bp>)> =
                         self.breakpoints.iter().map(|(p, l)| (p.clone(), l.clone())).collect();
                     for (path, lines) in all {
                         self.send_breakpoints(&path, &lines);
@@ -710,11 +785,12 @@ impl Debugger {
                     out.push(DebugAction::Ended);
                 }
                 "output" => {
-                    // The program writes to its own window; only the adapter's notes come here.
-                    if body["category"] == "console"
+                    // Logpoints, the adapter's notes and (Delve) the program's own output.
+                    if body["category"] != "telemetry"
                         && let Some(text) = body["output"].as_str()
+                        && !text.trim().is_empty()
                     {
-                        log::info!("netcoredbg: {}", text.trim());
+                        out.push(DebugAction::Output(text.trim_end().to_string()));
                     }
                 }
                 _ => {}
@@ -914,9 +990,9 @@ impl Debugger {
         if breakpoints.values().all(Vec::is_empty) {
             rows.push(Row::Info("F9 or a click on a line number sets one".into()));
         }
-        for (path, lines) in breakpoints {
-            for &l in lines {
-                rows.push(Row::Breakpoint(path.clone(), l));
+        for (path, bps) in breakpoints {
+            for b in bps {
+                rows.push(Row::Breakpoint(path.clone(), b.clone()));
             }
         }
         self.rows = rows;
@@ -967,7 +1043,7 @@ impl Debugger {
                 Some(DebugAction::ShowLocation(p, l)) => PanelAction::Jump(p, l),
                 _ => PanelAction::None,
             },
-            Some(Row::Breakpoint(p, l)) => PanelAction::Jump(p, l),
+            Some(Row::Breakpoint(p, b)) => PanelAction::Jump(p, b.line),
             _ => PanelAction::None,
         }
     }
@@ -997,7 +1073,7 @@ impl Debugger {
                     self.watches.remove(i);
                     PanelAction::None
                 }
-                Some(Row::Breakpoint(p, l)) => PanelAction::RemoveBreakpoint(p, l),
+                Some(Row::Breakpoint(p, b)) => PanelAction::RemoveBreakpoint(p, b.line),
                 _ => PanelAction::None,
             },
             _ => PanelAction::None,
@@ -1058,9 +1134,14 @@ impl Debugger {
                     });
                     (format!("{marker}{}{place}", fr.name), if fr.path.is_some() { theme.panel_text } else { theme.panel_dim })
                 }
-                Row::Breakpoint(p, l) => {
+                Row::Breakpoint(p, b) => {
                     let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                    (format!("  ● {name}:{}", l + 1), theme.panel_text)
+                    let extra = match (&b.condition, &b.log) {
+                        (_, Some(m)) => format!("   log “{m}”"),
+                        (Some(c), None) => format!("   if {c}"),
+                        _ => String::new(),
+                    };
+                    (format!("  {} {name}:{}{extra}", b.mark(), b.line + 1), theme.panel_text)
                 }
             };
             let color = if i == self.selected && focused { theme.tab_text_active } else { color };
@@ -1309,7 +1390,7 @@ mod tests {
         let mut d = Debugger::new(&mut fs, font, "monospace".into());
         d.set_wake(|| {});
         let mut bps = Breakpoints::new();
-        bps.insert(source.clone(), vec![5]); // int b = a * 21;
+        bps.insert(source.clone(), vec![Bp::at(5)]); // int b = a * 21;
         d.start(project, bps);
         let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -1363,7 +1444,7 @@ mod tests {
             let mut d = Debugger::new(&mut fs, font, "monospace".into());
             d.set_wake(|| {});
             let mut bps = Breakpoints::new();
-            bps.insert(source.clone(), vec![1]); // b = a * 21
+            bps.insert(source.clone(), vec![Bp::at(1)]); // b = a * 21
             d.start_script(kind, source.clone(), bps);
             let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1394,6 +1475,103 @@ mod tests {
             assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, 2))), "{}: step did not reach line 3", kind.label());
             d.stop();
             assert_eq!(d.phase, Phase::Idle);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Python (debugpy) and Rust (CodeLLDB): a plain breakpoint, a step, a conditional
+    /// breakpoint in a loop and a logpoint. `cargo test -p wyven-app -- --ignored conditions --nocapture`
+    #[test]
+    #[ignore = "needs debugpy and CodeLLDB; opens console windows"]
+    fn sessions_with_conditions_and_logpoints() {
+        let dir = std::env::temp_dir().join(format!("wyven-bp-debug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rs").join("src")).unwrap();
+        std::fs::write(dir.join("rs").join("Cargo.toml"), "[package]
+name = \"bp\"
+version = \"0.1.0\"
+edition = \"2021\"
+").unwrap();
+        let py = "a = 2
+b = a * 21
+total = 0
+for i in range(10):
+    total += i
+print(b, total)
+";
+        let rs = "fn main() {
+    let a = 2;
+    let b = a * 21;
+    let mut total = 0;
+    for i in 0..10 {
+        total += i;
+    }
+    println!(\"{b} {total}\");
+}
+";
+        // (kind, file, text, plain breakpoint line, line after a step, loop line, print line)
+        let cases = [
+            (ScriptKind::Python, dir.join("main.py"), py, 1, 2, 4, 5),
+            (ScriptKind::Rust, dir.join("rs").join("src").join("main.rs"), rs, 2, 3, 5, 7),
+        ];
+        for (kind, source, text, plain, next, looped, print) in cases {
+            std::fs::write(&source, text).unwrap();
+            let mut fs = FontSystem::new();
+            let font = FontMetrics { size: 14.0, line_h: 20.0, cell_w: 8.0 };
+            let mut d = Debugger::new(&mut fs, font, "monospace".into());
+            d.set_wake(|| {});
+            let mut bps = Breakpoints::new();
+            bps.insert(
+                source.clone(),
+                vec![
+                    Bp::at(plain),
+                    Bp { line: looped, condition: Some("i == 5".into()), log: None },
+                    Bp { line: print, condition: None, log: Some("total is {total}".into()) },
+                ],
+            );
+            d.start_script(kind, source.clone(), bps);
+            let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                while std::time::Instant::now() < until {
+                    for a in d.poll() {
+                        match &a {
+                            DebugAction::Message(m) => eprintln!("{}: {m}", kind.label()),
+                            DebugAction::Output(o) => eprintln!("{} output: {o}", kind.label()),
+                            _ => {}
+                        }
+                        if want(&a) {
+                            return true;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                false
+            };
+            let var = |d: &mut Debugger, name: &str| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !d.vars.iter().any(|v| v.name == name) && std::time::Instant::now() < until {
+                    d.poll();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                d.vars.iter().find(|v| v.name == name).map(|v| v.value.clone())
+            };
+            let started = std::time::Instant::now();
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == plain)), "{}: no stop at the breakpoint", kind.label());
+            println!("{}: stopped after {:.1} s", kind.label(), started.elapsed().as_secs_f32());
+            assert_eq!(var(&mut d, "a").as_deref(), Some("2"), "{}", kind.label());
+            d.step("next");
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == next)), "{}: step", kind.label());
+            d.continue_();
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == looped)), "{}: no stop in the loop", kind.label());
+            d.vars.clear();
+            assert_eq!(var(&mut d, "i").as_deref(), Some("5"), "{}: the condition i == 5", kind.label());
+            d.continue_();
+            // The logpoint writes (and does not stop).
+            let logged = wait_for(&mut d, &|a| matches!(a, DebugAction::Output(o) if o.contains("total is 45")));
+            assert!(logged, "{}: no logpoint output", kind.label());
+            assert!(!matches!(d.phase, Phase::Stopped), "{}: the logpoint stopped", kind.label());
+            d.stop();
             std::thread::sleep(std::time::Duration::from_millis(800));
         }
         let _ = std::fs::remove_dir_all(&dir);

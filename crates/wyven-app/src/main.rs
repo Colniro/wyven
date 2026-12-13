@@ -430,6 +430,8 @@ enum Overlay {
     References(menu::Menu),
     /// Alt → d → w: expression to watch.
     Watch(menu::Prompt),
+    /// Condition (or, with `log`, message) of the breakpoint on `line`.
+    BreakpointEdit { prompt: menu::Prompt, line: usize, log: bool },
     /// Alt → a → k: the Anthropic API key.
     ApiKey(menu::Prompt),
 }
@@ -3298,8 +3300,8 @@ impl State {
             view.set_area(self.layout.editor);
             self.configure_view(&mut view);
             self.git.load_head(path);
-            if let Some(lines) = self.breakpoint_store.get(path) {
-                view.set_breakpoints(lines.clone());
+            if let Some(bps) = self.breakpoint_store.get(path) {
+                view.set_breakpoint_specs(bps.clone());
             }
             if self.tabs[self.active].is_untouched() {
                 self.tabs[self.active] = view;
@@ -3362,7 +3364,7 @@ impl State {
             if tab.breakpoints().is_empty() {
                 self.breakpoint_store.remove(p);
             } else {
-                self.breakpoint_store.insert(p.to_path_buf(), tab.breakpoints().to_vec());
+                self.breakpoint_store.insert(p.to_path_buf(), tab.breakpoint_specs());
             }
             self.closed.push(p.to_path_buf());
             for server in self.servers.values_mut() {
@@ -3884,6 +3886,10 @@ impl State {
             }
             Overlay::Watch(_) => {
                 self.watch_key(event, &key);
+                return;
+            }
+            Overlay::BreakpointEdit { .. } => {
+                self.breakpoint_edit_key(event, &key);
                 return;
             }
             Overlay::None => {}
@@ -7300,7 +7306,7 @@ impl State {
                 if t.breakpoints().is_empty() {
                     all.remove(p);
                 } else {
-                    all.insert(p.to_path_buf(), t.breakpoints().to_vec());
+                    all.insert(p.to_path_buf(), t.breakpoint_specs());
                 }
             }
         }
@@ -7314,9 +7320,74 @@ impl State {
             return;
         };
         ed.toggle_breakpoint(line);
-        let lines = ed.breakpoints().to_vec();
-        self.debugger.set_breakpoints(&path, &lines);
+        let bps = ed.breakpoint_specs();
+        self.debugger.set_breakpoints(&path, &bps);
         self.window.request_redraw();
+    }
+
+    /// Alt → d → c / l: asks for the condition or log message of the breakpoint on the
+    /// cursor's line (made if there is none).
+    fn start_breakpoint_edit(&mut self, log: bool) {
+        let ed = self.editor();
+        if ed.doc.path().is_none() {
+            self.show("Save the file first to set breakpoints.");
+            return;
+        }
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let bp = ed.breakpoint_at(line).unwrap_or_else(|| debug::Bp::at(line));
+        let (title, text) = if log {
+            (format!("Logpoint on line {}: message, {{expression}} is filled in (empty: plain breakpoint; Enter, Esc)", line + 1), bp.log.unwrap_or_default())
+        } else {
+            (format!("Stop on line {} only when … (e.g. i == 5; empty: always; Enter, Esc)", line + 1), bp.condition.unwrap_or_default())
+        };
+        let fs = self.renderer.font_system();
+        let prompt = menu::Prompt::new(fs, self.ui_font, &title, &text);
+        self.overlay = Overlay::BreakpointEdit { prompt, line, log };
+    }
+
+    fn breakpoint_edit_key(&mut self, event: &KeyEvent, key: &Key) {
+        let mods = self.modifiers;
+        let ctrl = mods.control_key() && !mods.alt_key();
+        let Overlay::BreakpointEdit { prompt, line, log } = &mut self.overlay else { return };
+        match key {
+            Key::Named(NamedKey::Escape) => self.overlay = Overlay::None,
+            Key::Named(NamedKey::Enter) => {
+                let (text, line, log) = (prompt.text.trim().to_string(), *line, *log);
+                self.overlay = Overlay::None;
+                let ed = &mut self.tabs[self.active];
+                let Some(path) = ed.doc.path().map(Path::to_path_buf) else { return };
+                let mut bp = ed.breakpoint_at(line).unwrap_or_else(|| debug::Bp::at(line));
+                let value = (!text.is_empty()).then_some(text);
+                if log {
+                    bp.log = value;
+                } else {
+                    bp.condition = value;
+                }
+                let what = match (&bp.condition, &bp.log) {
+                    (_, Some(_)) => "Logpoint set: its message goes to Problems → Output (Alt → r → o)",
+                    (Some(_), None) => "Conditional breakpoint set",
+                    _ => "Breakpoint set",
+                };
+                ed.set_breakpoint(bp);
+                let bps = ed.breakpoint_specs();
+                self.debugger.set_breakpoints(&path, &bps);
+                self.show(what);
+            }
+            Key::Named(NamedKey::Backspace) => prompt.backspace(ctrl),
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::End | NamedKey::Home) => prompt.keep(),
+            Key::Character(c) if ctrl && c.as_str() == "v" => {
+                if let Some(t) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
+                    && let Overlay::BreakpointEdit { prompt, .. } = &mut self.overlay
+                {
+                    prompt.type_text(t.lines().next().unwrap_or("").trim());
+                }
+            }
+            _ => {
+                if let Some(t) = Keymap::text(event, mods) {
+                    prompt.type_text(&t);
+                }
+            }
+        }
     }
 
     fn show_debug_panel(&mut self, focus: bool) {
@@ -7365,6 +7436,8 @@ impl State {
                 self.overlay = Overlay::Watch(prompt);
             }
             D::InstallAdapter => self.install_debugger(),
+            D::ConditionalBreakpoint => self.start_breakpoint_edit(false),
+            D::Logpoint => self.start_breakpoint_edit(true),
             D::Attach => {
                 if self.debugger.active() {
                     self.show("A debug session is already running (Shift+F5 stops it).");
@@ -7405,11 +7478,12 @@ impl State {
                 }
                 self.show("Installing debugpy … then F5 debugs Python files");
             }
-            Some(debug_adapters::ScriptKind::Node) => {
-                self.debugger.install_js_debug();
-                self.show("Downloading the JavaScript debugger (js-debug) from GitHub …");
+            Some(kind) => {
+                self.debugger.install(kind);
+                let how = if kind == debug_adapters::ScriptKind::Go { "with go install" } else { "from GitHub" };
+                self.show(format!("Installing the {} debugger ({}) {how} …", kind.label(), kind.adapter_name()));
             }
-            None => self.show("Open a Python or JavaScript file first (the .NET debugger is netcoredbg, see the guide)"),
+            None => self.show("Open a Python, JavaScript, Rust, C/C++ or Go file first (the .NET debugger is netcoredbg, see the guide)"),
         }
     }
 
@@ -7577,10 +7651,10 @@ impl State {
                 if let Some(i) = self.tab_for(&path) {
                     let t = &mut self.tabs[i];
                     t.toggle_breakpoint(line);
-                    let lines = t.breakpoints().to_vec();
-                    self.debugger.set_breakpoints(&path, &lines);
+                    let bps = t.breakpoint_specs();
+                    self.debugger.set_breakpoints(&path, &bps);
                 } else if let Some(lines) = self.breakpoint_store.get_mut(&path) {
-                    lines.retain(|&l| l != line);
+                    lines.retain(|b| b.line != line);
                     let lines = lines.clone();
                     if lines.is_empty() {
                         self.breakpoint_store.remove(&path);
@@ -7620,6 +7694,11 @@ impl State {
                     self.tooltip = Some(completion::Tooltip::new(fs, self.ui_font, &self.family, &self.theme, &text, x, y));
                 }
                 debug::DebugAction::Ended => {}
+                debug::DebugAction::Output(text) => {
+                    for line in text.lines() {
+                        self.problems.push_output(line.to_string());
+                    }
+                }
             }
         }
         self.window.request_redraw();
@@ -8451,8 +8530,8 @@ impl State {
         if self.debugger.active() && self.editor().breakpoints() != bps_before.as_slice()
             && let Some(path) = self.editor().doc.path().map(Path::to_path_buf)
         {
-            let lines = self.editor().breakpoints().to_vec();
-            self.debugger.set_breakpoints(&path, &lines);
+            let bps = self.editor().breakpoint_specs();
+            self.debugger.set_breakpoints(&path, &bps);
         }
         self.lsp_after_edit();
         if !keeps_completion {
@@ -9277,7 +9356,7 @@ impl State {
         }
         match &mut self.overlay {
             Overlay::Menu(m) => m.prepare(self.renderer.font_system(), &self.theme, &self.family),
-            Overlay::Rename { prompt, .. } | Overlay::NewBranch(prompt) => {
+            Overlay::Rename { prompt, .. } | Overlay::NewBranch(prompt) | Overlay::BreakpointEdit { prompt, .. } => {
                 prompt.prepare(self.renderer.font_system(), &self.theme, &self.family)
             }
             Overlay::Branches(m)
@@ -9679,6 +9758,7 @@ impl State {
                     }
                 }
                 Overlay::NewBranch(prompt)
+                | Overlay::BreakpointEdit { prompt, .. }
                 | Overlay::Watch(prompt)
                 | Overlay::ApiKey(prompt)
                 | Overlay::RenameTerminal(prompt, _)

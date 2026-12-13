@@ -305,6 +305,20 @@ JavaScript debugger. The program runs in a console window of its own, so it can 
 `Alt d i` installs the missing one: `pip install debugpy` in a terminal, or js-debug downloaded
 from GitHub into `%APPDATA%\Wyven\js-debug`.
 
+**Rust, C/C++ and Go.** In a `.rs` file `F5` builds the Cargo project (`cargo build`) and debugs
+the program the file belongs to with CodeLLDB; a single `.c`/`.cpp` file is compiled with clang or
+gcc (`-g -O0`) first. `Alt d i` downloads CodeLLDB (MIT) from GitHub into
+`%APPDATA%\Wyven\codelldb` (or Wyven uses the one of VS Code's CodeLLDB extension). Rust stops on a
+panic. In a `.go` file `F5` debugs its package with Delve (`dlv dap`); `Alt d i` runs
+`go install github.com/go-delve/delve/cmd/dlv@latest`. The Go support is not tested yet.
+
+**Conditional breakpoints and logpoints.** `Alt d c` asks for a condition for the breakpoint on
+the cursor's line (`i == 5`): it only stops when the condition holds (◉ in the gutter). `Alt d l`
+makes a logpoint (◆): it does not stop but writes its message to Problems → Output, with
+expressions in braces filled in (`total is {total}`). An empty text turns either back into a plain
+breakpoint. The debug panel lists them with their condition or message. Messages from the debugger
+(and the output of Go programs) also go to Problems → Output.
+
 ## AI suggestions
 
 Suggestions are prepared quietly after a short pause and appear gray once you have not typed for

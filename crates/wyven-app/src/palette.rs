@@ -142,6 +142,8 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
         ("Debug: Step Into", "F11", K(C::Debug(DebugCmd::StepInto))),
         ("Debug: Step Out", "Shift+F11", K(C::Debug(DebugCmd::StepOut))),
         ("Debug: Toggle Breakpoint", "F9", K(C::Debug(DebugCmd::ToggleBreakpoint))),
+        ("Debug: Conditional Breakpoint …", "Alt d c", K(C::Debug(DebugCmd::ConditionalBreakpoint))),
+        ("Debug: Logpoint …", "Alt d l", K(C::Debug(DebugCmd::Logpoint))),
         ("Debug: Show Panel", "Alt d d", K(C::Debug(DebugCmd::ShowPanel))),
         ("Debug: Add Watch …", "Alt d w", K(C::Debug(DebugCmd::AddWatch))),
         ("Debug: Attach to Process …", "Alt d a", K(C::Debug(DebugCmd::Attach))),
