@@ -56,7 +56,7 @@ impl Panel {
         }
     }
 
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
     }
 }
@@ -1003,20 +1003,21 @@ impl DockBar {
         scale: f32,
         strips: &[Strip],
         focused: Option<Panel>,
+        pick: impl Fn(&Strip) -> bool,
         under: &mut Vec<Quad>,
         cards: &mut Vec<wyven_render::RoundRect>,
         text: &mut Vec<TextBlock<'a>>,
     ) {
         let h = strip_h(self.ui);
         let pad = self.ui.cell_w * 1.2;
-        for s in strips {
+        for s in strips.iter().filter(|s| pick(s)) {
             let r = s.rect;
             under.push(Quad { x: r.x, y: r.y, w: r.w, h, color: theme.panel_bg });
             under.push(Quad { x: r.x + pad * 0.5, y: r.y + h - 1.0, w: r.w - pad, h: 1.0, color: theme.divider });
         }
         let accent_h = (2.0 * scale).round();
         for t in &self.spans {
-            let Some(s) = strips.get(t.pane) else { continue };
+            let Some(s) = strips.get(t.pane).filter(|s| pick(s)) else { continue };
             let r = s.rect;
             let is_active = s.active == t.panel;
             if t.x0 >= r.x + r.w {
@@ -1045,6 +1046,9 @@ impl DockBar {
         }
         let size = (self.ui.size * 1.05).round();
         for (pane, _, b, r) in &self.buttons {
+            if !strips.get(*pane).is_some_and(&pick) {
+                continue;
+            }
             let Some((_, buf)) = self.icons.iter().find(|(k, _)| k == b) else { continue };
             let hover = self.hover == Some((*pane, *b));
             if hover {

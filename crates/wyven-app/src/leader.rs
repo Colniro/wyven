@@ -59,6 +59,8 @@ pub enum Action {
     ToggleStickyScroll,
     /// Only the text, fullscreen.
     ToggleZen,
+    /// Explorer and activity bar hidden until the mouse touches the left edge.
+    ToggleCompact,
     ToggleWordWrap,
     ToggleInlayHints,
     ToggleCodeLens,
@@ -246,6 +248,7 @@ const VIEW: &[Item] = &[
     item('l', "code lens on/off", ToggleCodeLens),
     item('w', "word wrap on/off", ToggleWordWrap),
     item('z', "zen mode", ToggleZen),
+    item('k', "compact mode (side bar floats in)", ToggleCompact),
     item('t', "toggle light/dark theme", ToggleTheme),
     item('c', "color theme …", ChooseTheme),
     item('f', "fold / unfold at cursor", Run(Command::Fold(FoldCmd::Toggle))),

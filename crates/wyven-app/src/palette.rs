@@ -111,6 +111,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
         ("View: Minimap Blocks / Bar / Off", "Alt v m", Ld(L::CycleMinimap)),
         ("View: Toggle Sticky Scroll", "Alt v s", Ld(L::ToggleStickyScroll)),
         ("View: Zen Mode", "Alt v z", Ld(L::ToggleZen)),
+        ("View: Compact Mode", "Alt v k", Ld(L::ToggleCompact)),
         ("View: Toggle Word Wrap", "Alt v w", Ld(L::ToggleWordWrap)),
         ("View: Toggle Inlay Hints", "Alt v i", Ld(L::ToggleInlayHints)),
         ("View: Markdown Preview", "Alt m", Ld(L::MarkdownPreview)),

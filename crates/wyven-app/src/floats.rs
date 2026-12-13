@@ -400,7 +400,7 @@ impl State {
             Panel::Problems => self.problems.draw(theme, focused, &mut under, &mut text),
             Panel::Tests => self.tests.draw(theme, focused, &mut under, &mut text),
         }
-        self.floats[wi].bar.draw(theme, scale, std::slice::from_ref(&strip), focused_panel, &mut under, &mut cards, &mut text);
+        self.floats[wi].bar.draw(theme, scale, std::slice::from_ref(&strip), focused_panel, |_| true, &mut under, &mut cards, &mut text);
         // A colored line at the top: the panel's color, bright while it has the focus.
         let color = crate::chrome::panel_color(active, theme.dark);
         over.push(Quad { x: 0.0, y: 0.0, w: rect.w, h: (2.0 * scale).round(), color: if focused { color } else { color.with_alpha(0x60) } });
@@ -414,6 +414,9 @@ impl State {
             overlay_cards: &[],
             overlay: &[],
             overlay_text: &[],
+            float_cards: &[],
+            float: &[],
+            float_text: &[],
         };
         if !self.renderer.draw_window(id, &scene) {
             self.floats[wi].window.request_redraw();

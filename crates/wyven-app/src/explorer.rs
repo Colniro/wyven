@@ -147,6 +147,11 @@ impl Explorer {
         if area != self.area {
             self.area = area;
             self.dirty = true;
+            // Taller now (or shown again after being hidden): no scrolling past the end.
+            if area.h > 0.0 {
+                let max = self.rows.len().saturating_sub(self.rows_visible());
+                self.scroll = self.scroll.min(max);
+            }
         }
     }
 

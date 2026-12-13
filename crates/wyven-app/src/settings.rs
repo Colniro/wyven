@@ -85,6 +85,10 @@ font_scale = 0.93
 explorer_width = 30
 # Show RAM and key-to-frame time in the status bar
 show_metrics = false
+# Compact mode: explorer and activity bar hidden, they float in at the left edge (Alt → v → k)
+compact = false
+# Font of the interface (tabs, explorer, menus, status bar); "" = the code font
+font_family = "Segoe UI"
 
 [ai]
 # AI suggestions while typing (Tab accepts, Ctrl+→ one word, Esc dismisses).
@@ -257,6 +261,10 @@ pub struct UiSettings {
     pub font_scale: f32,
     pub explorer_width: f32,
     pub show_metrics: bool,
+    /// Explorer and activity bar hidden; they float in over the code at the left edge.
+    pub compact: bool,
+    /// Font of the interface (tabs, explorer, menus, status bar); empty = the code font.
+    pub font_family: String,
 }
 
 impl Default for Settings {
@@ -288,7 +296,7 @@ impl Default for EditorSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false }
+        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false, compact: false, font_family: "Segoe UI".into() }
     }
 }
 

@@ -244,6 +244,15 @@ always shows the two keys that reach everything, **Search Ctrl+Q** and **Command
 can be clicked. The settings page has a row of categories under its search field that jump to
 their group.
 
+**Compact mode** (Alt → v → k, or `compact` in the settings) hides the activity bar and the
+panels docked left. Touch the left window edge with the mouse (a 24 px zone) and they float in
+over the code without moving it; they go again when the mouse leaves them. A panel there that
+gets the focus from the keyboard floats in too.
+
+The interface (tabs, explorer, panel headers, menus, status bar) uses **Segoe UI**; code,
+terminal and input fields keep the code font. `[ui] font_family` picks another interface font
+(empty = the code font). On a touchpad the editor scrolls by pixels, not whole lines.
+
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open
 them (folders join the workspace). Closing the window with unsaved files asks: save all and close,

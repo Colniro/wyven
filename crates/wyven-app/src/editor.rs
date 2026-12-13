@@ -385,6 +385,9 @@ pub struct EditorView {
     pub preview: bool,
     syntax: Option<Syntax>,
     pub scroll_line: usize,
+    /// Pixels the first line is scrolled past the top (0 ≤ it < a line): touchpads scroll by
+    /// pixels, not whole lines.
+    scroll_px: f32,
     pub scroll_x: f32,
     area: Rect,
     font: FontMetrics,
@@ -605,6 +608,7 @@ impl EditorView {
             preview: false,
             syntax,
             scroll_line: 0,
+            scroll_px: 0.0,
             scroll_x: 0.0,
             area: Rect::default(),
             font,
@@ -837,7 +841,7 @@ impl EditorView {
             None if line >= self.scroll_line => self.rows_between(self.scroll_line, line) as f32,
             None => -(self.rows_between(line, self.scroll_line) as f32),
         };
-        let y = self.area.y + rows * self.font.line_h;
+        let y = self.top() + rows * self.font.line_h;
         (x, y)
     }
 
@@ -1027,7 +1031,40 @@ impl EditorView {
 
     /// Visible line count (the last one may be cut off).
     pub fn rows(&self) -> usize {
-        ((self.area.h / self.font.line_h).ceil() as usize).max(1)
+        // One more when the first line is partly scrolled away.
+        ((self.area.h / self.font.line_h).ceil() as usize).max(1) + usize::from(self.scroll_px > 0.0)
+    }
+
+    /// Screen y of the first row (above the area by the pixels scrolled past it).
+    fn top(&self) -> f32 {
+        self.area.y - self.scroll_px
+    }
+
+    /// Scrolls by pixels (a touchpad); positive goes down in the file.
+    pub fn scroll_pixels(&mut self, dy: f32) {
+        let lh = self.font.line_h;
+        let mut px = self.scroll_px + dy;
+        while px >= lh {
+            let before = self.scroll_line;
+            self.scroll_by(1);
+            if self.scroll_line == before {
+                px = 0.0;
+                break;
+            }
+            px -= lh;
+        }
+        while px < 0.0 {
+            if self.scroll_line == 0 {
+                px = 0.0;
+                break;
+            }
+            self.scroll_by(-1);
+            px += lh;
+        }
+        if self.scroll_line + 1 >= self.doc.text().len_lines() {
+            px = 0.0;
+        }
+        self.scroll_px = px;
     }
 
     fn full_rows(&self) -> usize {
@@ -1212,6 +1249,7 @@ impl EditorView {
         let top_margin = (margin + self.sticky.len()).min(rows / 2);
         if line < self.scroll_line || self.rows_between(self.scroll_line, line) < top_margin {
             self.scroll_line = self.back_visible(line, top_margin);
+            self.scroll_px = 0.0;
         } else if self.rows_between(self.scroll_line, line) + margin >= rows {
             self.scroll_line = self.back_visible(line, rows - margin - 1);
         }
@@ -1244,7 +1282,7 @@ impl EditorView {
     /// Text position under a window coordinate.
     pub fn hit_test(&self, x: f32, y: f32) -> usize {
         let rope = self.doc.text();
-        let row = ((y - self.area.y) / self.font.line_h).floor().max(0.0) as usize;
+        let row = ((y - self.top()) / self.font.line_h).floor().max(0.0) as usize;
         let map = self.row_map();
         let (line, kind) = map
             .at(row)
@@ -1657,7 +1695,7 @@ impl EditorView {
         if !self.color_preview || !self.shows_colors() || !self.text_contains(x, y) {
             return None;
         }
-        let row = ((y - self.area.y) / self.font.line_h) as usize;
+        let row = ((y - self.top()) / self.font.line_h) as usize;
         let (line, kind) = self.row_map().at(row)?;
         if kind != RowKind::Text {
             return None;
@@ -1733,7 +1771,7 @@ impl EditorView {
             return (self.scroll_line == 0).then_some(self.area.y);
         }
         let row = map.row(line)?;
-        Some(self.area.y + (row + 1 + map.wrap_rows(line)) as f32 * self.font.line_h)
+        Some(self.top() + (row + 1 + map.wrap_rows(line)) as f32 * self.font.line_h)
     }
 
     /// Shows (or hides) the lightbulb on `line`.
@@ -2393,7 +2431,10 @@ impl EditorView {
         let first = lines.first().copied().unwrap_or(0);
         let last = lines.last().map_or(first, |l| l + 1);
         let row_of = |line: usize| map.row(line);
-        let row_y = |row: usize| a.y + row as f32 * lh;
+        let top = self.top();
+        let row_y = |row: usize| top + row as f32 * lh;
+        // Quads drawn from here on are cut at the area (a partly scrolled first line).
+        let (under_from, over_from) = (under.len(), over.len());
         // Line and screen column (inlay hints included) of a char position.
         // Positions from servers (errors, hints) can be stale and past the end: clamp them.
         let col_of = |pos: usize| {
@@ -2695,31 +2736,39 @@ impl EditorView {
         text.push(TextBlock {
             buffer: &self.gutter_buf,
             x: a.x + cw,
-            y: a.y,
+            y: top,
             color: theme.gutter_text,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.mark_buf,
             x: a.x + 0.1 * cw,
-            y: a.y,
+            y: top,
             color: theme.error,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.fold_buf,
             x: a.x + (self.gutter_cells as f32 + 1.2) * cw,
-            y: a.y,
+            y: top,
             color: theme.gutter_text,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.text_buf,
             x: text_x,
-            y: a.y,
+            y: top,
             color: theme.text,
             clip: Some([text_left as i32, code_top, text_right as i32, bottom]),
         });
+        if self.scroll_px > 0.0 {
+            let (y0, y1) = (a.y, a.y + a.h);
+            for q in under[under_from..].iter_mut().chain(over[over_from..].iter_mut()) {
+                let (t, b) = (q.y.max(y0), (q.y + q.h).min(y1));
+                q.y = t;
+                q.h = (b - t).max(0.0);
+            }
+        }
         if !self.sticky.is_empty() {
             // Covers selections and highlights of the lines underneath.
             let h = self.sticky_h();

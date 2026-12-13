@@ -283,8 +283,8 @@ struct Split {
     tab_spans: Vec<(f32, f32)>,
 }
 
-/// Colored tab labels (italic or not) and the x range of each tab.
-type TabBar = (Vec<(String, Rgba, bool)>, Vec<(f32, f32)>);
+/// Colored tab labels (italic or not) and the byte range of each tab in their text.
+type TabBar = (Vec<(String, Rgba, bool)>, Vec<std::ops::Range<usize>>);
 
 /// Cells at the end of a tab for its close button.
 const TAB_CLOSE_CELLS: usize = 4;
@@ -294,9 +294,10 @@ fn tab_close_span((_, x1): (f32, f32), cw: f32) -> (f32, f32) {
     (x1 - cw * (TAB_CLOSE_CELLS as f32 - 0.6), x1 - cw * 0.9)
 }
 
-/// Labels and screen spans of a tab bar.
-fn tab_bar_spans(tabs: &[EditorView], active: usize, x0: f32, cw: f32, theme: &Theme) -> TabBar {
-    let mut x = x0;
+/// Labels of a tab bar and the byte range of each tab; `lead` and `trail` are the spaces before
+/// the badge and after the name (room for the close button).
+fn tab_bar_labels(tabs: &[EditorView], active: usize, theme: &Theme, lead: &str, trail: &str) -> TabBar {
+    let mut at = 0;
     let (mut labels, mut spans) = (Vec::new(), Vec::new());
     for (i, t) in tabs.iter().enumerate() {
         // "  C# Program.cs    ": badge, name, and room for the close button (drawn on top).
@@ -311,19 +312,36 @@ fn tab_bar_spans(tabs: &[EditorView], active: usize, x0: f32, cw: f32, theme: &T
             chrome::file_badge(&name, theme.dark)
         };
         let text_color = if i == active { theme.tab_text_active } else { theme.tab_text };
-        let cells = 2 + 2 + 1 + name.chars().count() + TAB_CLOSE_CELLS;
-        let w = cells as f32 * cw;
-        spans.push((x, x + w));
-        x += w;
-        labels.push(("  ".to_string(), text_color, false));
+        let start = at;
+        labels.push((lead.to_string(), text_color, false));
         labels.push((badge.to_string(), if i == active { badge_color } else { badge_color.with_alpha(0xB0) }, false));
         // A preview tab: the name in italics (a slightly other color, so it is shaped again).
         let name_color = if t.preview { text_color.with_alpha(0xE8) } else { text_color };
         labels.push((" ".to_string(), text_color, false));
         labels.push((name, name_color, t.preview));
-        labels.push((" ".repeat(TAB_CLOSE_CELLS), text_color, false));
+        labels.push((trail.to_string(), text_color, false));
+        at += labels[labels.len() - 5..].iter().map(|(t, ..)| t.len()).sum::<usize>();
+        spans.push(start..at);
     }
     (labels, spans)
+}
+
+/// The screen x range of each byte range in a shaped line (its first glyph to its last).
+fn glyph_spans(buf: &Buffer, ranges: &[std::ops::Range<usize>], x0: f32) -> Vec<(f32, f32)> {
+    let Some(run) = buf.layout_runs().next() else { return vec![(x0, x0); ranges.len()] };
+    ranges
+        .iter()
+        .map(|r| {
+            let gs = run.glyphs.iter().filter(|g| r.contains(&g.start));
+            let (a, b) = gs.fold((f32::MAX, f32::MIN), |(a, b), g| (a.min(g.x), b.max(g.x + g.w)));
+            if a <= b { (x0 + a, x0 + b) } else { (x0, x0) }
+        })
+        .collect()
+}
+
+/// Spaces in the interface font that are about `cells` code cells wide.
+fn ui_spaces(cells: f32, cw: f32, space_w: f32) -> String {
+    " ".repeat(((cells * cw) / space_w.max(1.0)).ceil().max(1.0) as usize)
 }
 
 /// The text style of one part of a tab label.
@@ -492,6 +510,9 @@ struct Layout {
     tabs2: Option<Rect>,
     editor2: Option<Rect>,
     status: Rect,
+    /// Compact mode with the side bar floated in: the area it covers (activity bar and the
+    /// panes docked left), drawn above the code.
+    peek: Option<Rect>,
 }
 
 struct State {
@@ -499,6 +520,9 @@ struct State {
     renderer: Renderer,
     theme: Theme,
     family: String,
+    /// The interface font (tabs, explorer, menus, status bar) and the width of its space.
+    ui_family: String,
+    ui_space_w: f32,
     font_pt: f32,
     font: FontMetrics,
     ui_font: FontMetrics,
@@ -659,6 +683,14 @@ struct State {
     bulb_asked: Option<(PathBuf, u64, usize)>,
     /// Zen mode: only the text, fullscreen; and when Esc was last pressed (twice leaves).
     zen: bool,
+    /// Compact mode: the side bar is floated in (the mouse touched the left edge, or a panel
+    /// there got the focus from the keyboard, which `peek_key` remembers).
+    peek: bool,
+    peek_key: bool,
+    /// A panel of the side bar had the focus at the last check (to notice it getting it).
+    peek_focus_was: bool,
+    /// The mouse left the window (its last position stays in `mouse`).
+    mouse_outside: bool,
     last_escape: Option<Instant>,
     split: Option<Split>,
     /// Shortcuts from keymap.toml.
@@ -893,6 +925,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 state.mouse.x = x;
                 state.mouse.y = y;
+                state.mouse_outside = false;
+                state.update_peek();
                 if let Some((i, _)) = state.resizing {
                     state.resize_split(i, x, y);
                 }
@@ -1093,6 +1127,11 @@ impl ApplicationHandler<UserEvent> for App {
                 state.mouse_button(button, btn == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => state.wheel(delta),
+            WindowEvent::CursorLeft { .. } => {
+                // Off the window: a floated-in side bar goes again.
+                state.mouse_outside = true;
+                state.update_peek();
+            }
             WindowEvent::RedrawRequested => state.redraw(),
             _ => {}
         }
@@ -1246,6 +1285,23 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// The interface font from the settings if it is installed, otherwise the code font.
+fn choose_ui_family(fs: &FontSystem, wanted: &str, code: &str) -> String {
+    let wanted = wanted.trim();
+    let installed = !wanted.is_empty()
+        && fs.db().faces().any(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(wanted)));
+    if installed { wanted.to_string() } else { code.to_string() }
+}
+
+/// The width of a space in a font.
+fn space_width(fs: &mut FontSystem, family: &str, ui: FontMetrics) -> f32 {
+    let mut b = Buffer::new(fs, Metrics::new(ui.size, ui.line_h));
+    b.set_wrap(Wrap::None);
+    b.set_text("          ", &Attrs::new().family(Family::Name(family)), Shaping::Advanced, None);
+    b.shape_until_scroll(fs, false);
+    b.layout_runs().next().map_or(ui.cell_w, |r| r.line_w / 10.0)
+}
+
 fn font_metrics(fs: &mut FontSystem, family: &str, size: f32, line_height: f32) -> FontMetrics {
     let line_h = (size * line_height).round();
     let attrs = Attrs::new().family(Family::Name(family));
@@ -1364,6 +1420,8 @@ impl State {
         let (size, lh) = (settings.font.size, settings.font.line_height);
         let font = font_metrics(fs, &family, size * scale, lh);
         let ui_font = font_metrics(fs, &family, size * scale * settings.ui.font_scale, lh);
+        let ui_family = choose_ui_family(fs, &settings.ui.font_family, &family);
+        let ui_space_w = space_width(fs, &ui_family, ui_font);
         let editor = EditorView::new(Document::default(), fs, font, family.clone());
         let ui_metrics = Metrics::new(ui_font.size, ui_font.line_h);
         let mut line_buffer = || {
@@ -1382,11 +1440,11 @@ impl State {
         let popup = Popup::new(fs, ui_font);
         let palette = Palette::new(fs, ui_font);
         let terminal_panel = terminal::TerminalPanel::new(fs, font, ui_font, family.clone());
-        let dock_bar = dock::DockBar::new(fs, ui_font, family.clone());
+        let dock_bar = dock::DockBar::new(fs, ui_font, ui_family.clone());
         let tab_icons = Self::make_tab_icons(fs, ui_font);
         let alert = alert::Alert::new(fs, ui_font);
         let activity = chrome::ActivityBar::new(fs, ui_font);
-        let settings_page = settings_page::SettingsPage::new(ui_font, family.clone());
+        let settings_page = settings_page::SettingsPage::new(ui_font, ui_family.clone());
         let find_bar = find::FindBar::new(fs, ui_font);
         let (initial_theme, theme_error) = match Theme::resolve(&settings.theme) {
             Ok(t) => (t, None),
@@ -1394,11 +1452,11 @@ impl State {
         };
         let find_labels = find::ToggleLabels::new(fs, ui_font, &family, &initial_theme);
         let search = search_panel::SearchPanel::new(fs, ui_font, family.clone());
-        let mut git = git_panel::GitPanel::new(fs, ui_font, family.clone());
+        let mut git = git_panel::GitPanel::new(fs, ui_font, ui_family.clone());
         let mut debugger = debug::Debugger::new(fs, ui_font, family.clone());
-        let problems = problems::ProblemsPanel::new(fs, ui_font, family.clone());
-        let tests = test_panel::TestPanel::new(fs, ui_font, family.clone());
-        let welcome_page = welcome::Welcome::new(fs, ui_font, family.clone());
+        let problems = problems::ProblemsPanel::new(fs, ui_font, ui_family.clone());
+        let tests = test_panel::TestPanel::new(fs, ui_font, ui_family.clone());
+        let welcome_page = welcome::Welcome::new(fs, ui_font, ui_family.clone());
         let debug_proxy = proxy.clone();
         debugger.set_wake(move || {
             let _ = debug_proxy.send_event(UserEvent::Debug);
@@ -1418,6 +1476,8 @@ impl State {
             renderer,
             theme: initial_theme,
             family,
+            ui_family,
+            ui_space_w,
             font_pt: settings.font.size,
             font,
             ui_font,
@@ -1453,7 +1513,7 @@ impl State {
             keymap: Keymap::default(),
             modifiers: ModifiersState::empty(),
             alt_alone: false,
-            mouse: Mouse { x: 0.0, y: 0.0, dragging: false, last_click: None, minimap_drag: None },
+            mouse: Mouse { x: -1.0, y: -1.0, dragging: false, last_click: None, minimap_drag: None },
             clipboard: arboard::Clipboard::new().ok(),
             last_copy: None,
             status_left,
@@ -1502,6 +1562,10 @@ impl State {
             bulb_wait: None,
             bulb_asked: None,
             zen: false,
+            peek: false,
+            peek_key: false,
+            peek_focus_was: false,
+            mouse_outside: true,
             last_escape: None,
             split: None,
             custom_keys: custom_keys::CustomKeys::default(),
@@ -1578,11 +1642,13 @@ impl State {
         let (w, h) = (w as f32, h as f32);
         let scale = self.renderer.scale_factor();
         let zen = self.zen;
+        let compact = self.settings.ui.compact && !zen;
         let status_h = if zen { 0.0 } else { (self.ui_font.line_h * 1.3).round() };
         let tabs_h = if zen { 0.0 } else { (self.ui_font.line_h * 1.75).round() };
         let body_h = h - status_h;
         // Cards on a frame (Visual Studio 2026 style): a gap around and between them.
-        let act_w = if zen { 0.0 } else { (self.ui_font.line_h * 2.3).round() };
+        let full_act = (self.ui_font.line_h * 2.3).round();
+        let act_w = if zen || compact { 0.0 } else { full_act };
         let gap = if zen { 0.0 } else { (6.0 * scale).round() };
         let half = (gap / 2.0).round();
         let radius = (7.0 * scale).round();
@@ -1593,11 +1659,31 @@ impl State {
         if self.explorer.is_none() {
             view.hide(Panel::Explorer);
         }
-        let arranged = if zen {
+        // Compact mode: the panes docked left are left out, so the code keeps their room;
+        // floated in, they are placed as usual but on top of it.
+        let left: Vec<Panel> = Panel::ALL.into_iter().filter(|&p| self.dock.side_of(p) == Some(dock::Side::Left)).collect();
+        let mut slim = view.clone();
+        if compact {
+            for &p in &left {
+                slim.hide(p);
+            }
+        }
+        let mut arranged = if zen {
             dock::Arrangement::default()
         } else {
-            view.arrange(Rect { x: ox + half, y: oy + half, w: rw - gap, h: rh - gap }, gap)
+            slim.arrange(Rect { x: ox + half, y: oy + half, w: rw - gap, h: rh - gap }, gap)
         };
+        let mut peek = None;
+        if compact && self.peek {
+            let fx = full_act + half;
+            let full = view.arrange(Rect { x: fx + half, y: oy + half, w: w - full_act - 2.0 * gap, h: rh - gap }, gap);
+            let mut right = full_act;
+            for b in full.panes.into_iter().filter(|b| left.contains(&b.active)) {
+                right = right.max(b.rect.x + b.rect.w);
+                arranged.panes.push(b);
+            }
+            peek = Some(Rect { x: 0.0, y: 0.0, w: right + half, h: body_h });
+        }
         let editor_card = if zen {
             let col = (self.font.cell_w * 104.0).min(w);
             Rect { x: ((w - col) / 2.0).round(), y: 0.0, w: col, h: body_h }
@@ -1618,7 +1704,8 @@ impl State {
         };
         let (tabs, editor, preview) = fill(editor_card, preview_on);
         self.layout = Layout {
-            activity: Rect { x: 0.0, y: 0.0, w: act_w, h: body_h },
+            activity: Rect { x: 0.0, y: 0.0, w: if peek.is_some() { full_act } else { act_w }, h: body_h },
+            peek,
             editor_card,
             editor2_card: None,
             radius,
@@ -1841,6 +1928,68 @@ impl State {
         self.dock_changed();
     }
 
+    /// Compact mode: `x` is over the floated-in side bar.
+    fn in_peek(&self, x: f32) -> bool {
+        self.layout.peek.is_some_and(|r| x >= r.x && x < r.x + r.w)
+    }
+
+    /// Alt → v → k: compact mode on/off, saved in settings.toml.
+    fn toggle_compact(&mut self) {
+        let on = !self.settings.ui.compact;
+        self.settings.ui.compact = on;
+        self.peek = false;
+        self.peek_key = false;
+        if on && self.focused_panel().is_some_and(|p| self.dock.side_of(p) == Some(dock::Side::Left)) {
+            self.focus = Focus::Editor;
+        }
+        self.relayout();
+        let label = if on { "Compact mode: the side bar floats in at the left edge" } else { "Compact mode off" };
+        match settings::store_value(Some("ui"), "compact", if on { "true" } else { "false" }) {
+            Ok(()) => {
+                self.settings_mtime = settings::modified();
+                self.show(label);
+            }
+            Err(e) => self.show(format!("{label} (not saved: {e})")),
+        }
+    }
+
+    /// Compact mode: floats the side bar in when the mouse touches the left edge (a 24 px
+    /// zone) or a panel there gets the focus from the keyboard; out again when the mouse
+    /// leaves it (or, opened by keyboard, the focus does).
+    fn update_peek(&mut self) {
+        let compact = self.settings.ui.compact && !self.zen;
+        let focus_left = self.focused_panel().is_some_and(|p| self.dock.side_of(p) == Some(dock::Side::Left));
+        let gained = focus_left && !self.peek_focus_was;
+        self.peek_focus_was = focus_left;
+        let scale = self.renderer.scale_factor();
+        let x = if self.mouse_outside { -1.0 } else { self.mouse.x };
+        let want = if !compact {
+            false
+        } else if self.peek {
+            let over = self.layout.peek.is_some_and(|r| x >= 0.0 && x < r.x + r.w + 8.0 * scale);
+            let busy = !matches!(self.overlay, Overlay::None) || self.panel_drag.is_some() || self.resizing.is_some();
+            over || busy || (self.peek_key && focus_left)
+        } else if gained {
+            self.peek_key = true;
+            true
+        } else {
+            self.peek_key = false;
+            x >= 0.0 && x <= 24.0 * scale
+        };
+        if want == self.peek {
+            return;
+        }
+        self.peek = want;
+        if !want {
+            self.peek_key = false;
+            if focus_left {
+                self.focus = Focus::Editor;
+                self.peek_focus_was = false;
+            }
+        }
+        self.relayout();
+    }
+
     /// Alt → v → z: everything but the text disappears, the window goes fullscreen.
     fn toggle_zen(&mut self) {
         self.zen = !self.zen;
@@ -1988,7 +2137,7 @@ impl State {
     fn show_context(&mut self, b: ctxmenu::MenuBuilder, x: f32, y: f32) {
         let (w, h) = self.renderer.size();
         let fs = self.renderer.font_system();
-        let menu = b.build(fs, self.ui_font, &self.family, x, y, (w as f32, h as f32));
+        let menu = b.build(fs, self.ui_font, &self.ui_family, x, y, (w as f32, h as f32));
         self.overlay = Overlay::Context(menu);
         self.tooltip = None;
         self.window.request_redraw();
@@ -2841,6 +2990,8 @@ impl State {
         let lh = self.settings.font.line_height;
         self.font = font_metrics(fs, &family, self.font_pt * scale, lh);
         self.ui_font = font_metrics(fs, &family, self.font_pt * scale * self.settings.ui.font_scale, lh);
+        self.ui_family = choose_ui_family(fs, &self.settings.ui.font_family, &family);
+        self.ui_space_w = space_width(fs, &self.ui_family, self.ui_font);
         let (font, ui) = (self.font, self.ui_font);
         for t in &mut self.tabs {
             t.set_font(self.renderer.font_system(), font);
@@ -2865,7 +3016,7 @@ impl State {
         self.problems.set_font(ui);
         self.tests.set_font(ui);
         self.welcome.set_font(ui);
-        self.settings_page.set_font(ui, self.family.clone());
+        self.settings_page.set_font(ui, self.ui_family.clone());
         self.dock_bar.set_font(self.renderer.font_system(), ui);
         self.tab_icons = Self::make_tab_icons(self.renderer.font_system(), ui);
         self.activity.set_font(self.renderer.font_system(), ui);
@@ -2887,7 +3038,7 @@ impl State {
     /// An error that must not be missed: a card above the status bar, and the status text.
     fn warn(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        self.alert.show(self.renderer.font_system(), self.ui_font, &self.family, &self.theme, &msg);
+        self.alert.show(self.renderer.font_system(), self.ui_font, &self.ui_family, &self.theme, &msg);
         self.show(msg);
         self.window.request_redraw();
     }
@@ -2943,7 +3094,7 @@ impl State {
     fn open_roots(&mut self, roots: Vec<PathBuf>, file: Option<PathBuf>) {
         self.save_session();
         let fs = self.renderer.font_system();
-        let mut ex = Explorer::new(roots[0].clone(), fs, self.ui_font, self.family.clone());
+        let mut ex = Explorer::new(roots[0].clone(), fs, self.ui_font, self.ui_family.clone());
         for r in &roots[1..] {
             ex.add_root(r.clone());
         }
@@ -8068,6 +8219,7 @@ impl State {
             FocusOtherHalf => self.focus_other_half(),
             CloseSplit => self.close_split(),
             ToggleZen => self.toggle_zen(),
+            ToggleCompact => self.toggle_compact(),
             ToggleWordWrap => self.toggle_word_wrap(),
             OpenFolder => self.pick_folder(),
             ExplorerOp(op) => self.start_explorer_op(op),
@@ -8971,6 +9123,9 @@ impl State {
             self.ai_toggle();
             return;
         }
+        // Compact mode: over the floated-in side bar only it takes clicks, not what is under it.
+        let in_peek = self.in_peek(x);
+        let side = |p: Panel| self.dock.side_of(p) == Some(dock::Side::Left);
         if button == MouseButton::Left
             && let Some(item) = self.activity.hit(x, y)
         {
@@ -8978,30 +9133,31 @@ impl State {
             return;
         }
         if button == MouseButton::Left {
-            if let Some(i) = self.splitter_at(x, y) {
+            if !in_peek && let Some(i) = self.splitter_at(x, y) {
                 let pos = if self.layout.splitters[i].dir == dock::Dir::Row { x } else { y };
                 self.resizing = Some((i, pos));
                 return;
             }
             match self.dock_bar.hit(x, y) {
-                Some(dock::HeaderHit::Tab(tab)) => {
+                Some(dock::HeaderHit::Tab(tab)) if !in_peek || side(tab.panel) => {
                     self.panel_drag = Some(PanelDrag { what: Dragged::Panel(tab.panel), from: (x, y), at: (x, y), moved: false, targets: Vec::new(), target: None });
                     self.activate_panel(tab.panel);
                     return;
                 }
-                Some(dock::HeaderHit::Button(_, panel, button)) => {
+                Some(dock::HeaderHit::Button(_, panel, button)) if !in_peek || side(panel) => {
                     self.header_button(panel, button);
                     return;
                 }
-                None => {}
+                _ => {}
             }
         }
         let inside = |r: Option<Rect>| r.is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
-        if inside(self.layout.tabs2) || inside(self.layout.editor2) {
+        if !in_peek && (inside(self.layout.tabs2) || inside(self.layout.editor2)) {
             // The other half: it gets the focus, then the click works as usual.
             self.focus_other_half();
         }
         if button == MouseButton::Left
+            && !in_peek
             && let Some(r) = self.run_button()
             && x >= r.x
             && x < r.x + r.w
@@ -9012,7 +9168,7 @@ impl State {
             return;
         }
         let t = self.layout.tabs;
-        if y >= t.y && y < t.y + t.h && x >= t.x && x < t.x + t.w {
+        if !in_peek && y >= t.y && y < t.y + t.h && x >= t.x && x < t.x + t.w {
             if let Some(i) = self.tab_spans.iter().position(|&(a, b)| x >= a && x < b) {
                 let (cx0, cx1) = tab_close_span(self.tab_spans[i], self.ui_font.cell_w);
                 match button {
@@ -9031,7 +9187,7 @@ impl State {
             return;
         }
 
-        if self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
+        if !in_peek && self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
             self.focus = Focus::Terminal;
             if let Some((i, close)) = self.terminal.list_hit(x, y) {
                 match (button, close) {
@@ -9254,11 +9410,40 @@ impl State {
         }
     }
 
+    /// The mouse is over the active editor's text and nothing else catches the wheel there.
+    fn over_plain_editor(&self) -> bool {
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let e = self.layout.editor;
+        matches!(self.overlay, Overlay::None)
+            && !self.in_peek(x)
+            && self.diff.is_none()
+            && !self.editor().settings_page
+            && self.preview.as_ref().is_none_or(|p| !p.contains(x, y))
+            && x >= e.x
+            && x < e.x + e.w
+            && y >= e.y
+            && y < e.y + e.h
+    }
+
     fn wheel(&mut self, delta: MouseScrollDelta) {
+        // Over the editor the wheel scrolls by pixels: a touchpad's small steps (fractions of a
+        // wheel notch) move the text smoothly, a notch still moves exactly three lines.
+        if !self.modifiers.shift_key() && self.over_plain_editor() {
+            let lh = self.font.line_h;
+            let (px, py) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => (x * 3.0 * self.font.cell_w, y * 3.0 * lh),
+                MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+            };
+            let ed = self.editor_mut();
+            ed.scroll_pixels(-py);
+            ed.scroll_x_by(-px);
+            self.window.request_redraw();
+            return;
+        }
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (x * 3.0, y * 3.0),
             MouseScrollDelta::PixelDelta(p) => {
-                // Touchpads send small pixel steps: collect them into whole lines, else each
+                // Elsewhere small pixel steps are collected into whole lines, else each
                 // step would round to 0 and nothing would scroll.
                 let lh = self.font.line_h as f64;
                 self.wheel_rest.0 += (p.x / lh) as f32;
@@ -9275,7 +9460,7 @@ impl State {
             self.window.request_redraw();
             return;
         }
-        if self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
+        if !self.in_peek(x) && self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
             let (row, col) = self.terminal.cell_at(x, y);
             if let Some(t) = self.terminal.term() {
                 t.scroll_at(dy.round() as i32, row, col);
@@ -9376,13 +9561,13 @@ impl State {
 
     fn update_tab_bar(&mut self) {
         let cw = self.ui_font.cell_w;
-        let (spans, tab_spans) = tab_bar_spans(&self.tabs, self.active, self.layout.tabs.x, cw, &self.theme);
-        self.tab_spans = tab_spans;
-        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let lead = ui_spaces(2.0, cw, self.ui_space_w);
+        let trail = ui_spaces(TAB_CLOSE_CELLS as f32, cw, self.ui_space_w);
+        let (spans, ranges) = tab_bar_labels(&self.tabs, self.active, &self.theme, &lead, &trail);
+        let attrs = Attrs::new().family(Family::Name(&self.ui_family));
         let extra = chrome::size_key(self.layout.tabs.x, self.ui_font.size);
         if let (Some(sp), Some(t2)) = (&mut self.split, self.layout.tabs2) {
-            let (labels, spans2) = tab_bar_spans(&sp.tabs, sp.active, t2.x, cw, &self.theme);
-            sp.tab_spans = spans2;
+            let (labels, ranges2) = tab_bar_labels(&sp.tabs, sp.active, &self.theme, &lead, &trail);
             // Only shaped again when the labels changed.
             let key = chrome::spans_key(labels.iter().map(|(t, c, _)| (t.as_str(), *c)), extra ^ 1);
             if key != self.tab_bar_keys.1 {
@@ -9394,6 +9579,7 @@ impl State {
                 None,
             );
             sp.tab_bar.shape_until_scroll(self.renderer.font_system(), false);
+            sp.tab_spans = glyph_spans(&sp.tab_bar, &ranges2, t2.x);
             }
         }
         let key = chrome::spans_key(spans.iter().map(|(t, c, _)| (t.as_str(), *c)), extra);
@@ -9408,6 +9594,7 @@ impl State {
             None,
         );
         self.tab_bar.shape_until_scroll(self.renderer.font_system(), false);
+        self.tab_spans = glyph_spans(&self.tab_bar, &ranges, self.layout.tabs.x);
     }
 
     fn update_status(&mut self) {
@@ -9483,7 +9670,7 @@ impl State {
         }
         let pos_len = left.find("   ").unwrap_or(left.len());
         let left_parts = if self.diff.is_none() && left.starts_with("Ln ") { vec![(StatusItem::GotoLine, 0..pos_len)] } else { Vec::new() };
-        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let attrs = Attrs::new().family(Family::Name(&self.ui_family));
         let ai_label = self.ai.label();
         let fs = self.renderer.font_system();
         // Shaped only when a text changed (most frames change nothing here).
@@ -9537,6 +9724,9 @@ impl State {
     }
 
     fn redraw(&mut self) {
+        // Compact mode: a side panel that got the focus from the keyboard floats in (first,
+        // so the panels are laid out for it before they prepare their text).
+        self.update_peek();
         // The peek belongs to one tab and one version of its text.
         if self.git_peek.as_ref().is_some_and(|p| p.tab != self.active || self.tabs.get(p.tab).map(|t| t.doc.version()) != Some(p.version)) {
             self.git_peek = None;
@@ -9673,6 +9863,8 @@ impl State {
 
         // Which panels show (before the panels hand out their text for this frame).
         let shown = Panel::ALL.map(|p| self.panel_shown(p));
+        // Panels of the floated-in side bar draw above the code (compact mode).
+        let floating = Panel::ALL.map(|p| self.layout.peek.is_some() && self.dock.side_of(p) == Some(dock::Side::Left));
         let focused_panel = self.focused_panel();
         // A new file or folder name typed in the explorer: room for it there.
         let new_entry_dir = match &self.overlay {
@@ -9708,6 +9900,9 @@ impl State {
         let mut cards: Vec<RoundRect> = Vec::new();
         let mut masks: Vec<RoundRect> = Vec::new();
         let mut overlay_cards: Vec<RoundRect> = Vec::new();
+        let mut float_cards: Vec<RoundRect> = Vec::new();
+        let mut float: Vec<Quad> = Vec::new();
+        let mut float_text: Vec<TextBlock<'_>> = Vec::new();
         let mut git_peek_rects: Option<(Rect, Rect, Rect)> = None;
         // The cards everything sits on, rounded; the focused one gets a colored edge.
         if !self.zen {
@@ -9722,6 +9917,16 @@ impl State {
                 all.push((c, theme.background));
             }
             for b in &l.panes {
+                if floating[b.active.index()] {
+                    // Floated in: a card with a shadow above the code.
+                    let r = b.rect;
+                    let shadow = Rgba(0, 0, 0, if theme.dark { 0x99 } else { 0x40 });
+                    float_cards.push(RoundRect::shadow(r.x, r.y, r.w, r.h, shadow, rad, (16.0 * scale).round()));
+                    float_cards.push(RoundRect::new(r.x, r.y, r.w, r.h, theme.panel_bg, rad));
+                    let edge = if focused_card == Some(r) { focus_color.with_alpha(0x70) } else { theme.divider };
+                    float_cards.push(RoundRect::outline(r.x, r.y, r.w, r.h, edge, rad, scale.round().max(1.0)));
+                    continue;
+                }
                 all.push((b.rect, theme.panel_bg));
             }
             for (r, color) in all {
@@ -9736,28 +9941,44 @@ impl State {
                 }
             }
             let shown_panels: Vec<Panel> = Panel::ALL.into_iter().filter(|p| self.panel_open(*p)).collect();
-            self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut cards, &mut text);
+            if l.peek.is_some() {
+                let a = l.activity;
+                float_cards.push(RoundRect::new(a.x, a.y, a.w + rad, a.h, theme.frame, 0.0));
+                self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut float_cards, &mut float_text);
+            } else if l.activity.w > 0.0 {
+                self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut cards, &mut text);
+            }
         }
 
         if shown[1] {
-            self.search.draw(theme, self.focus == Focus::Search, &mut under, &mut text);
+            let (u, t) = if floating[1] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.search.draw(theme, self.focus == Focus::Search, u, t);
         }
         if shown[2] {
-            self.git.draw(theme, self.focus == Focus::Git, &mut under, &mut text);
+            let (u, t) = if floating[2] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.git.draw(theme, self.focus == Focus::Git, u, t);
         }
         if shown[3] {
-            self.debugger.draw(theme, self.focus == Focus::Debug, &mut under, &mut text);
+            let (u, t) = if floating[3] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.debugger.draw(theme, self.focus == Focus::Debug, u, t);
         }
         if shown[5] {
-            self.problems.draw(theme, self.focus == Focus::Problems, &mut under, &mut text);
+            let (u, t) = if floating[5] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.problems.draw(theme, self.focus == Focus::Problems, u, t);
         }
         if shown[6] {
-            self.tests.draw(theme, self.focus == Focus::Tests, &mut under, &mut text);
+            let (u, t) = if floating[6] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.tests.draw(theme, self.focus == Focus::Tests, u, t);
         }
         if let (Some(ex), true) = (&self.explorer, shown[0]) {
-            ex.draw(theme, self.focus == Focus::Explorer, &mut under, &mut text);
+            let (u, t) = if floating[0] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            ex.draw(theme, self.focus == Focus::Explorer, u, t);
         }
-        self.dock_bar.draw(theme, scale, &strips, focused_panel, &mut under, &mut cards, &mut text);
+        let floats_strip = |s: &dock::Strip| floating[s.active.index()];
+        self.dock_bar.draw(theme, scale, &strips, focused_panel, |s| !floats_strip(s), &mut under, &mut cards, &mut text);
+        if l.peek.is_some() {
+            self.dock_bar.draw(theme, scale, &strips, focused_panel, floats_strip, &mut float, &mut float_cards, &mut float_text);
+        }
 
         // Tab bar: the active tab lifted, a colored line under it, × on the active and the
         // hovered tab (● for unsaved changes).
@@ -10098,6 +10319,9 @@ impl State {
             overlay_cards: &overlay_cards,
             overlay: &overlay,
             overlay_text: &overlay_text,
+            float_cards: &float_cards,
+            float: &float,
+            float_text: &float_text,
         };
         let drawn = self.renderer.draw(&scene);
         if let (Some((card, revert, close)), Some(p)) = (git_peek_rects, &mut self.git_peek) {
