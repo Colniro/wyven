@@ -315,17 +315,24 @@ impl ActivityBar {
                 ActItem::Settings => (false, theme.panel_text),
             };
             let pad = (6.0 * scale).round();
-            if self.hover == Some(*item) || on {
-                let a = if on { 0x26 } else { 0x16 };
-                let c = if on { color.with_alpha(a) } else { theme.panel_text.with_alpha(a) };
-                cards.push(RoundRect::new(r.x + pad, r.y + pad * 0.5, r.w - 2.0 * pad, r.h - pad, c, (6.0 * scale).round()));
+            let is_focused = matches!(item, ActItem::Panel(p) if focused == Some(*p));
+            // Quiet: only hovering shades a tile; open panels get a slim pill at the left edge,
+            // and only the focused panel shows its color.
+            if self.hover == Some(*item) {
+                cards.push(RoundRect::new(r.x + pad, r.y + pad * 0.5, r.w - 2.0 * pad, r.h - pad, theme.panel_text.with_alpha(0x14), (6.0 * scale).round()));
             }
             if on {
-                // A pill at the left edge marks the open panels; brighter for the focused one.
-                let h = (r.h * if focused == Some(match item { ActItem::Panel(p) => *p, _ => Panel::Explorer }) { 0.5 } else { 0.32 }).round();
-                cards.push(RoundRect::new(r.x + 1.0, r.y + (r.h - h) / 2.0, (3.0 * scale).round(), h, color, 2.0 * scale));
+                let h = (r.h * if is_focused { 0.5 } else { 0.32 }).round();
+                let pill = if is_focused { color } else { theme.panel_text.with_alpha(0x90) };
+                cards.push(RoundRect::new(r.x + 1.0, r.y + (r.h - h) / 2.0, (3.0 * scale).round(), h, pill, 2.0 * scale));
             }
-            let glyph_color = if on || self.hover == Some(*item) { color } else { theme.panel_dim };
+            let glyph_color = if is_focused {
+                color
+            } else if on || self.hover == Some(*item) {
+                theme.panel_text
+            } else {
+                theme.panel_dim
+            };
             let w = buf.layout_runs().next().map_or(size, |run| run.line_w);
             text.push(TextBlock {
                 buffer: buf,

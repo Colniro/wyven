@@ -56,6 +56,7 @@ mod vyre_link;
 mod theme;
 mod vscode_theme;
 mod workspace;
+mod session;
 mod plugins;
 mod update;
 
@@ -665,6 +666,10 @@ struct State {
     update_manual: bool,
     /// The `.code-workspace` file the workspace came from (folders are written back to it).
     workspace_file: Option<PathBuf>,
+    /// Open files of the project: brought back once at start, then saved when they change.
+    session_restored: bool,
+    session_saved: Option<(PathBuf, session::Session)>,
+    next_session_check: Instant,
     /// The file Git last followed (the panel shows the repository of the active file).
     git_followed: Option<PathBuf>,
 
@@ -814,6 +819,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => {
                 if state.confirm_close_window() {
+                    state.save_session();
                     state.debugger.stop();
                     for server in state.servers.values_mut() {
                         server.shutdown();
@@ -1095,6 +1101,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(state) = &mut self.state else { return };
         // "Save all and close" / "Close without saving" in the close dialog.
         if state.quit {
+            state.save_session();
             state.debugger.stop();
             for server in state.servers.values_mut() {
                 server.shutdown();
@@ -1115,6 +1122,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut wake = state.next_stats;
         state.explorer_disk_tick(now);
+        if now >= state.next_session_check {
+            state.next_session_check = now + Duration::from_secs(2);
+            state.save_session();
+        }
         if let Some(due) = state.held_hints.as_ref().map(|h| h.0) {
             if now >= due {
                 if let Some((_, path, version, hints)) = state.held_hints.take()
@@ -1467,6 +1478,9 @@ impl State {
             update_offer: None,
             update_manual: false,
             workspace_file: None,
+            session_restored: false,
+            session_saved: None,
+            next_session_check: Instant::now(),
             git_followed: None,
             proxy,
             servers: HashMap::new(),
@@ -2872,6 +2886,7 @@ impl State {
     }
 
     fn open_roots(&mut self, roots: Vec<PathBuf>, file: Option<PathBuf>) {
+        self.save_session();
         let fs = self.renderer.font_system();
         let mut ex = Explorer::new(roots[0].clone(), fs, self.ui_font, self.family.clone());
         for r in &roots[1..] {
@@ -2886,6 +2901,106 @@ impl State {
         self.follow_git(true);
         self.claude_workspace_changed();
         self.relayout();
+        if !self.session_restored {
+            self.session_restored = true;
+            self.restore_session();
+        }
+    }
+
+    /// What the session is saved under: the workspace file, else the main folder.
+    fn session_key(&self) -> Option<PathBuf> {
+        self.workspace_file.clone().or_else(|| self.project_root().map(Path::to_path_buf))
+    }
+
+    /// The open files as they are now (files without a name and the settings page left out).
+    fn current_session(&self) -> session::Session {
+        let half = |tabs: &[EditorView], active: usize| {
+            let mut h = session::Half::default();
+            for (i, t) in tabs.iter().enumerate() {
+                let Some(path) = t.doc.path() else { continue };
+                if t.settings_page {
+                    continue;
+                }
+                if i == active {
+                    h.active = h.tabs.len();
+                }
+                let r = t.doc.selection().primary();
+                h.tabs.push(session::Tab { path: path.to_path_buf(), cursor: r.head, anchor: r.anchor, scroll: t.scroll_line });
+            }
+            h
+        };
+        let mine = half(&self.tabs, self.active);
+        match &self.split {
+            None => session::Session { first: mine, split: None, stamp: 0 },
+            Some(sp) => {
+                let other = half(&sp.tabs, sp.active);
+                let (first, second) = if sp.focused_first { (mine, other) } else { (other, mine) };
+                session::Session {
+                    first,
+                    split: Some(session::Split { vertical: sp.vertical, second, focus_first: sp.focused_first }),
+                    stamp: 0,
+                }
+            }
+        }
+    }
+
+    /// Writes the session when it changed since the last write.
+    fn save_session(&mut self) {
+        if !self.session_restored {
+            return;
+        }
+        let Some(key) = self.session_key() else { return };
+        let now = self.current_session();
+        if self.session_saved.as_ref().is_some_and(|(k, s)| *k == key && *s == now) {
+            return;
+        }
+        session::save(&key, &now);
+        self.session_saved = Some((key, now));
+    }
+
+    /// Opens the files of the last session of this project again.
+    fn restore_session(&mut self) {
+        let Some(key) = self.session_key() else { return };
+        let Some(saved) = session::load(&key) else { return };
+        self.open_half(&saved.first);
+        if let Some(sp) = &saved.split {
+            // The new half starts with a copy of the active file; it goes if it was not there.
+            self.split_editor(sp.vertical);
+            let twin = self.tabs.first().and_then(|t| t.doc.path()).map(Path::to_path_buf);
+            self.open_half(&sp.second);
+            if let Some(twin) = twin
+                && !sp.second.tabs.iter().any(|t| t.path == twin)
+                && let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(twin.as_path()))
+                && self.tabs.len() > 1
+            {
+                self.close_tab(i);
+                let active = sp.second.tabs.get(sp.second.active).map(|t| t.path.clone());
+                if let Some(i) = active.and_then(|a| self.tab_for(&a)) {
+                    self.activate(i);
+                }
+            }
+            if sp.focus_first {
+                self.focus_other_half();
+            }
+        }
+        self.session_saved = Some((key, self.current_session()));
+        self.message = None;
+    }
+
+    /// Opens the tabs of one half with their cursor and scroll position.
+    fn open_half(&mut self, half: &session::Half) {
+        for t in &half.tabs {
+            self.open_path(&t.path);
+            let ed = self.editor_mut();
+            let len = ed.doc.text().len_chars();
+            let (head, anchor) = (t.cursor.min(len), t.anchor.min(len));
+            ed.doc.set_selection(wyven_buffer::Selection::single(wyven_buffer::Range::new(anchor, head)));
+            let lines = ed.doc.text().len_lines();
+            ed.scroll_line = t.scroll.min(lines.saturating_sub(1));
+        }
+        if let Some(i) = half.tabs.get(half.active).and_then(|t| self.tab_for(&t.path)) {
+            self.activate(i);
+        }
     }
 
     /// What an explorer operation acts on: the explorer's selection while it has the focus,
@@ -9331,6 +9446,17 @@ impl State {
         }
         self.redraw_floats();
         self.sync_split_twins();
+        // Only the editor half with the keyboard focus shows a caret.
+        let typing_here = self.focus == Focus::Editor;
+        let active = self.active;
+        if let Some(t) = self.tabs.get_mut(active) {
+            t.focused = typing_here;
+        }
+        if let Some(sp) = &mut self.split
+            && let Some(t) = sp.tabs.get_mut(sp.active)
+        {
+            t.focused = false;
+        }
         if !self.terminal_started && self.panel_shown(Panel::Terminal) {
             self.start_terminal();
         }
@@ -9483,10 +9609,7 @@ impl State {
         // The cards everything sits on, rounded; the focused one gets a colored edge.
         if !self.zen {
             let rad = l.radius;
-            let focus_color = match focused_panel {
-                Some(p) => chrome::panel_color(p, theme.dark),
-                None => theme.accent,
-            };
+            let focus_color = theme.accent;
             let focused_card = match focused_panel {
                 Some(p) => self.pane_rect(p),
                 None => Some(l.editor_card),
@@ -9502,8 +9625,9 @@ impl State {
                 cards.push(RoundRect::new(r.x, r.y, r.w, r.h, color, rad));
                 masks.push(RoundRect::corner_mask(r.x, r.y, r.w, r.h, theme.frame, rad));
                 if focused_card == Some(r) {
-                    let edge = (1.5 * scale).max(1.0);
-                    masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, focus_color.with_alpha(0xB0), rad, edge));
+                    // Quiet: a thin line in the accent; the caret and the tab show where typing goes.
+                    let edge = scale.round().max(1.0);
+                    masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, focus_color.with_alpha(0x70), rad, edge));
                 } else {
                     masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, theme.divider, rad, scale.round().max(1.0)));
                 }

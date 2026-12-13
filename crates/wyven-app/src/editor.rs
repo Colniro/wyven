@@ -376,6 +376,8 @@ pub struct EditorView {
     disk_mtime: Option<std::time::SystemTime>,
     /// Draw cursor and current-line highlight (off in the diff view).
     pub show_cursor: bool,
+    /// The keyboard focus is in this editor: only then the caret is drawn, so one place types.
+    pub focused: bool,
     syntax: Option<Syntax>,
     pub scroll_line: usize,
     pub scroll_x: f32,
@@ -593,6 +595,7 @@ impl EditorView {
             gutter_labels: None,
             disk_mtime: None,
             show_cursor: true,
+            focused: true,
             syntax,
             scroll_line: 0,
             scroll_x: 0.0,
@@ -2500,7 +2503,7 @@ impl EditorView {
 
         let sticky_bottom = a.y + self.sticky_h();
         let cursor_w = (2.0 * scale).round().max(1.0);
-        for r in self.doc.selection().ranges() {
+        for r in self.doc.selection().ranges().iter().filter(|_| self.focused) {
             let (line, col) = col_of(r.head);
             let Some((row, col)) = map.place(line, col) else { continue };
             if row_y(row) < sticky_bottom {

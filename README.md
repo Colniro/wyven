@@ -16,7 +16,7 @@ Dazu kommen Debugger, KI-Vorschläge, Inlay Hints, CodeLens, Markdown-Vorschau, 
 cargo run --release -- pfad/zum/Projektordner
 ```
 
-Mit einem Ordner öffnet sich dieser als Projekt, mit einer Datei die Datei samt ihrem Ordner. Ohne Pfad öffnet sich das zuletzt benutzte Projekt.
+Mit einem Ordner öffnet sich dieser als Projekt, mit einer Datei die Datei samt ihrem Ordner. Ohne Pfad öffnet sich das zuletzt benutzte Projekt. Jedes Projekt merkt sich seine offenen Dateien samt Cursor, Scrollposition und Split (`%APPDATA%\Wyven\sessions.json`) und öffnet sie beim nächsten Mal wieder.
 `cargo run` (ohne `--release`) baut schneller nach Änderungen, läuft aber langsamer und zeigt ein Konsolenfenster mit Logs.
 Die fertige Exe liegt nach dem Bauen unter `target\release\wyven.exe`.
 

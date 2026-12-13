@@ -231,6 +231,10 @@ levels have thin guides (settings "Bracket pair colors", "Indent guides", "Color
 
 ## Start page, dropping files, closing
 
+**Open files come back.** Each project remembers its open files with cursor, scroll position
+and split; opening the project again brings them back (files without a name are not kept).
+Only the editor half with the keyboard focus shows a caret, so you always see where typing goes.
+
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open
 them (folders join the workspace). Closing the window with unsaved files asks: save all and close,
@@ -360,5 +364,5 @@ files, network or programs. See [plugins.md](plugins.md) for writing your own.
 ## Files Wyven keeps
 
 Everything lives in `%APPDATA%\Wyven`: `settings.toml`, `layout.json` (panels),
-`workspaces.json` (added folders), `recent-projects.txt`, `themes\`, `plugins\`, `servers\`
+`workspaces.json` (added folders), `sessions.json` (open files per project), `recent-projects.txt`, `themes\`, `plugins\`, `servers\`
 (web language servers), `netcoredbg\`, and `crash.log` if Wyven ever crashes.
