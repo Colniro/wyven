@@ -197,6 +197,8 @@ enum Hit {
     Step(usize, f32),
     Edit(usize),
     Dropdown(usize),
+    /// A category chip: scroll to that group.
+    Jump(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +206,8 @@ enum Paint {
     Title,
     Text,
     Dim,
+    /// A setting's description.
+    Help,
     Accent,
     OnAccent,
     Field,
@@ -231,6 +235,8 @@ pub struct SettingsPage {
     hits: Vec<(Rect, Hit)>,
     content_h: f32,
     built_for: Option<String>,
+    /// Where each group's heading is (page y), for the category chips.
+    group_y: Vec<(&'static str, f32)>,
 }
 
 impl SettingsPage {
@@ -247,6 +253,7 @@ impl SettingsPage {
             hits: Vec::new(),
             content_h: 0.0,
             built_for: None,
+            group_y: Vec::new(),
         }
     }
 
@@ -303,6 +310,7 @@ impl SettingsPage {
         self.labels.clear();
         self.boxes.clear();
         self.hits.clear();
+        self.group_y.clear();
         let pad = self.pad();
         let lh = self.ui.line_h;
         let cw = self.ui.cell_w;
@@ -333,7 +341,35 @@ impl SettingsPage {
         };
         let (b, _, _) = self.text(fs, &shown, 1.0, false, None);
         self.labels.push(Label { buffer: b, x: x0 + cw, y: y + (fh - lh) / 2.0, paint });
-        y += fh + lh;
+        y += fh + lh * 0.6;
+
+        // The categories as chips: a click scrolls to the group.
+        if self.filter.trim().is_empty() {
+            let mut groups: Vec<&'static str> = Vec::new();
+            for it in ITEMS {
+                if !groups.contains(&it.group) {
+                    groups.push(it.group);
+                }
+            }
+            let ch = (lh * 1.3).round();
+            let mut x = x0;
+            for g in groups {
+                let (b, w, _) = self.text(fs, g, 0.95, false, None);
+                let bw = w + cw * 2.0;
+                if x > x0 && x + bw > x0 + width {
+                    x = x0;
+                    y += ch + lh * 0.3;
+                }
+                let r = Rect { x, y, w: bw, h: ch };
+                self.boxes.push((r, Paint::Border));
+                self.boxes.push((Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, Paint::Field));
+                self.labels.push(Label { buffer: b, x: x + cw, y: y + (ch - lh * 0.95) / 2.0, paint: Paint::Text });
+                self.hits.push((r, Hit::Jump(g)));
+                x += bw + cw * 0.6;
+            }
+            y += ch;
+        }
+        y += lh;
 
         let mut group = "";
         let mut any = false;
@@ -345,6 +381,7 @@ impl SettingsPage {
             if it.group != group {
                 group = it.group;
                 y += lh * 0.4;
+                self.group_y.push((group, y));
                 let (b, _, h) = self.text(fs, group, 1.2, true, None);
                 self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Text });
                 y += h + lh * 0.2;
@@ -355,7 +392,7 @@ impl SettingsPage {
             self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Text });
             y += h;
             let (b, _, h) = self.text(fs, it.help, 0.95, false, Some(width));
-            self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Dim });
+            self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Help });
             y += h + lh * 0.3;
             let value = value_of(settings, it);
             let ch = (lh * 1.4).round();
@@ -459,6 +496,8 @@ impl SettingsPage {
         let color = |p: Paint| match p {
             Paint::Title | Paint::Text => theme.text,
             Paint::Dim => theme.gutter_text,
+            // Descriptions must stay readable: the text color, only a little lighter.
+            Paint::Help => theme.text.with_alpha(0xA8),
             Paint::Accent => theme.accent,
             Paint::OnAccent => theme.background,
             Paint::Field => theme.current_line,
@@ -518,6 +557,13 @@ impl SettingsPage {
         let committed = self.commit(settings);
         let action = match hit {
             None | Some(Hit::Filter) => PageAction::None,
+            Some(Hit::Jump(g)) => {
+                if let Some(&(_, y)) = self.group_y.iter().find(|(n, _)| *n == g) {
+                    let max = (self.content_h - self.area.h).max(0.0);
+                    self.scroll_y = (y - self.ui.line_h * 0.5).clamp(0.0, max);
+                }
+                PageAction::None
+            }
             Some(Hit::OpenFile) => PageAction::OpenFile,
             Some(Hit::Dropdown(i)) => {
                 // Below the box, in window coordinates.

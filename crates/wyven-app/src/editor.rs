@@ -380,6 +380,9 @@ pub struct EditorView {
     pub focused: bool,
     /// The other half of a split: no minimap, so it does not show twice.
     pub minimap_hidden: bool,
+    /// Opened with one click in the explorer: the next such click replaces it, until it is
+    /// edited or opened with a double click (its name is in italics).
+    pub preview: bool,
     syntax: Option<Syntax>,
     pub scroll_line: usize,
     pub scroll_x: f32,
@@ -599,6 +602,7 @@ impl EditorView {
             show_cursor: true,
             focused: true,
             minimap_hidden: false,
+            preview: false,
             syntax,
             scroll_line: 0,
             scroll_x: 0.0,

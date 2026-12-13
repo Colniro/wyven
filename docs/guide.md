@@ -238,6 +238,12 @@ Errors that must not be missed (a file that cannot be saved, opened or deleted) 
 above the status bar for a few seconds; a click closes it. The minimap only shows where the code
 keeps about 90 columns next to it, and in a split only in the focused half.
 
+A single click on a file in the explorer opens it as a **preview tab** (name in italics): the
+next single click replaces it. Typing in it or a double click keeps it open. The status bar
+always shows the two keys that reach everything, **Search Ctrl+Q** and **Commands Alt**; both
+can be clicked. The settings page has a row of categories under its search field that jump to
+their group.
+
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open
 them (folders join the workspace). Closing the window with unsaved files asks: save all and close,

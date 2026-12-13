@@ -283,8 +283,8 @@ struct Split {
     tab_spans: Vec<(f32, f32)>,
 }
 
-/// Colored tab labels and the x range of each tab.
-type TabBar = (Vec<(String, Rgba)>, Vec<(f32, f32)>);
+/// Colored tab labels (italic or not) and the x range of each tab.
+type TabBar = (Vec<(String, Rgba, bool)>, Vec<(f32, f32)>);
 
 /// Cells at the end of a tab for its close button.
 const TAB_CLOSE_CELLS: usize = 4;
@@ -315,11 +315,21 @@ fn tab_bar_spans(tabs: &[EditorView], active: usize, x0: f32, cw: f32, theme: &T
         let w = cells as f32 * cw;
         spans.push((x, x + w));
         x += w;
-        labels.push(("  ".to_string(), text_color));
-        labels.push((badge.to_string(), if i == active { badge_color } else { badge_color.with_alpha(0xB0) }));
-        labels.push((format!(" {name}{}", " ".repeat(TAB_CLOSE_CELLS)), text_color));
+        labels.push(("  ".to_string(), text_color, false));
+        labels.push((badge.to_string(), if i == active { badge_color } else { badge_color.with_alpha(0xB0) }, false));
+        // A preview tab: the name in italics (a slightly other color, so it is shaped again).
+        let name_color = if t.preview { text_color.with_alpha(0xE8) } else { text_color };
+        labels.push((" ".to_string(), text_color, false));
+        labels.push((name, name_color, t.preview));
+        labels.push((" ".repeat(TAB_CLOSE_CELLS), text_color, false));
     }
     (labels, spans)
+}
+
+/// The text style of one part of a tab label.
+fn tab_attrs<'a>(attrs: &Attrs<'a>, color: Rgba, italic: bool) -> Attrs<'a> {
+    let a = attrs.clone().color(color.to_glyphon());
+    if italic { a.style(wyven_render::Style::Italic) } else { a }
 }
 
 /// A clickable part of the status bar.
@@ -329,6 +339,10 @@ enum StatusItem {
     Problems,
     Language,
     LineEnding,
+    /// "Search Ctrl+Q": the central search field.
+    Search,
+    /// "Commands Alt": the leader menu.
+    Commands,
 }
 
 /// The x range of each clickable part in a shaped line of text (byte ranges of the parts).
@@ -509,6 +523,8 @@ struct State {
     tab_icons: (Buffer, Buffer, Buffer),
     /// Errors that must not be missed, as a card above the status bar.
     alert: alert::Alert,
+    /// The last click on a file in the explorer (for double clicks).
+    explorer_click: Option<(Instant, PathBuf)>,
     /// The mouse is over the run button.
     run_hover: bool,
     /// What ▶ runs for (folder, file), checked again after a moment (files may appear).
@@ -1416,6 +1432,7 @@ impl State {
             tab_hover: None,
             tab_icons,
             alert,
+            explorer_click: None,
             run_hover: false,
             run_cache: Default::default(),
             tab_bar_keys: (0, 0),
@@ -2362,6 +2379,11 @@ impl State {
                 }
                 b = b.separator().item("Plain Text", "", C::SetLanguage(None));
                 self.show_context(b, x, top);
+            }
+            StatusItem::Search => self.open_palette(""),
+            StatusItem::Commands => {
+                self.overlay = Overlay::Leader { group: "", since: Instant::now(), shown: true };
+                self.window.request_redraw();
             }
             StatusItem::LineEnding => {
                 let b = ctxmenu::MenuBuilder::new()
@@ -3423,6 +3445,33 @@ impl State {
     }
 
     /// Opens a file in a tab (or switches to it if it is already open).
+    /// Opens a file from the explorer: `preview` replaces the last preview tab (if it is still
+    /// unchanged) instead of adding one more tab; otherwise the file stays open.
+    fn open_preview(&mut self, path: &Path, preview: bool) {
+        if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
+            if !preview {
+                self.tabs[i].preview = false;
+            }
+            self.open_path(path);
+            return;
+        }
+        let old = self.tabs.iter().position(|t| t.preview && !t.doc.is_dirty());
+        let before = self.tabs.len();
+        self.open_path(path);
+        let Some(new) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) else { return };
+        self.tabs[new].preview = preview;
+        // The new tab was added: the old preview tab goes (it is unchanged, so no question).
+        if preview
+            && self.tabs.len() > before
+            && let Some(old) = old
+        {
+            self.close_tab(old);
+            if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
+                self.activate(i);
+            }
+        }
+    }
+
     fn open_path(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
             self.activate(i);
@@ -9092,7 +9141,14 @@ impl State {
                 if button == MouseButton::Left
                     && let Some(i) = ex.row_at(y)
                         && let Some(path) = ex.activate(i) {
-                            self.open_path(&path);
+                            // One click opens a preview tab, a double click keeps the file open.
+                            let now = Instant::now();
+                            let double = self
+                                .explorer_click
+                                .as_ref()
+                                .is_some_and(|(t, p)| now.duration_since(*t) < DOUBLE_CLICK && *p == path);
+                            self.explorer_click = Some((now, path.clone()));
+                            self.open_preview(&path, !double);
                         }
                 return;
             }
@@ -9328,11 +9384,11 @@ impl State {
             let (labels, spans2) = tab_bar_spans(&sp.tabs, sp.active, t2.x, cw, &self.theme);
             sp.tab_spans = spans2;
             // Only shaped again when the labels changed.
-            let key = chrome::spans_key(labels.iter().map(|(t, c)| (t.as_str(), *c)), extra ^ 1);
+            let key = chrome::spans_key(labels.iter().map(|(t, c, _)| (t.as_str(), *c)), extra ^ 1);
             if key != self.tab_bar_keys.1 {
             self.tab_bar_keys.1 = key;
             sp.tab_bar.set_rich_text(
-                labels.iter().map(|(t, c)| (t.as_str(), attrs.clone().color(c.to_glyphon()))),
+                labels.iter().map(|(t, c, it)| (t.as_str(), tab_attrs(&attrs, *c, *it))),
                 &attrs,
                 Shaping::Advanced,
                 None,
@@ -9340,13 +9396,13 @@ impl State {
             sp.tab_bar.shape_until_scroll(self.renderer.font_system(), false);
             }
         }
-        let key = chrome::spans_key(spans.iter().map(|(t, c)| (t.as_str(), *c)), extra);
+        let key = chrome::spans_key(spans.iter().map(|(t, c, _)| (t.as_str(), *c)), extra);
         if key == self.tab_bar_keys.0 {
             return;
         }
         self.tab_bar_keys.0 = key;
         self.tab_bar.set_rich_text(
-            spans.iter().map(|(t, c)| (t.as_str(), attrs.clone().color(c.to_glyphon()))),
+            spans.iter().map(|(t, c, it)| (t.as_str(), tab_attrs(&attrs, *c, *it))),
             &attrs,
             Shaping::Advanced,
             None,
@@ -9398,8 +9454,16 @@ impl State {
         // The right side in parts; problems, language and line breaks can be clicked.
         let mut right = String::new();
         let mut parts = Vec::new();
+        // The two keys that reach everything, visible and clickable.
+        for (item, label) in [(StatusItem::Search, "Search Ctrl+Q"), (StatusItem::Commands, "Commands Alt")] {
+            let at = right.len();
+            right.push_str(label);
+            parts.push((item, at..right.len()));
+            right.push_str("  ·  ");
+        }
         if !problems.is_empty() {
-            parts.push((StatusItem::Problems, 0..problems.trim_end_matches("  ·  ").len()));
+            let at = right.len();
+            parts.push((StatusItem::Problems, at..at + problems.trim_end_matches("  ·  ").len()));
             right.push_str(&problems);
         }
         let at = right.len();
@@ -9481,6 +9545,10 @@ impl State {
         self.sync_split_twins();
         // Only the editor half with the keyboard focus shows a caret.
         let typing_here = self.focus == Focus::Editor;
+        // An edited preview tab stays open.
+        for t in self.tabs.iter_mut().filter(|t| t.preview && t.doc.is_dirty()) {
+            t.preview = false;
+        }
         let active = self.active;
         if let Some(t) = self.tabs.get_mut(active) {
             t.focused = typing_here;
