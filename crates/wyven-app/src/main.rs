@@ -57,6 +57,7 @@ mod theme;
 mod vscode_theme;
 mod workspace;
 mod session;
+mod alert;
 mod plugins;
 mod update;
 
@@ -302,7 +303,13 @@ fn tab_bar_spans(tabs: &[EditorView], active: usize, x0: f32, cw: f32, theme: &T
         // The lone empty tab is the start page.
         let welcome = tabs.len() == 1 && t.is_untouched();
         let name = if welcome { "Welcome".to_string() } else { t.file_name() };
-        let (badge, badge_color) = if welcome { ("✦", theme.accent) } else { chrome::file_badge(&name, theme.dark) };
+        let (badge, badge_color) = if welcome {
+            ("✦", theme.accent)
+        } else if t.settings_page {
+            ("⚙", theme.accent)
+        } else {
+            chrome::file_badge(&name, theme.dark)
+        };
         let text_color = if i == active { theme.tab_text_active } else { theme.tab_text };
         let cells = 2 + 2 + 1 + name.chars().count() + TAB_CLOSE_CELLS;
         let w = cells as f32 * cw;
@@ -500,6 +507,8 @@ struct State {
     status_texts: (String, String, String),
     /// ×, ● and ▶ (run) for the tab bar.
     tab_icons: (Buffer, Buffer, Buffer),
+    /// Errors that must not be missed, as a card above the status bar.
+    alert: alert::Alert,
     /// The mouse is over the run button.
     run_hover: bool,
     /// What ▶ runs for (folder, file), checked again after a moment (files may appear).
@@ -1059,6 +1068,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state: btn, button, .. } => {
+                if btn == ElementState::Pressed && state.alert.contains(state.mouse.x, state.mouse.y) {
+                    // A click on the error card closes it.
+                    state.alert.hide();
+                    state.window.request_redraw();
+                    return;
+                }
                 state.mouse_button(button, btn == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => state.wheel(delta),
@@ -1122,6 +1137,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut wake = state.next_stats;
         state.explorer_disk_tick(now);
+        if let Some(due) = state.alert.due() {
+            if now >= due {
+                state.alert.hide();
+                state.window.request_redraw();
+            } else {
+                wake = wake.min(due);
+            }
+        }
         if now >= state.next_session_check {
             state.next_session_check = now + Duration::from_secs(2);
             state.save_session();
@@ -1345,6 +1368,7 @@ impl State {
         let terminal_panel = terminal::TerminalPanel::new(fs, font, ui_font, family.clone());
         let dock_bar = dock::DockBar::new(fs, ui_font, family.clone());
         let tab_icons = Self::make_tab_icons(fs, ui_font);
+        let alert = alert::Alert::new(fs, ui_font);
         let activity = chrome::ActivityBar::new(fs, ui_font);
         let settings_page = settings_page::SettingsPage::new(ui_font, family.clone());
         let find_bar = find::FindBar::new(fs, ui_font);
@@ -1391,6 +1415,7 @@ impl State {
             tab_spans: Vec::new(),
             tab_hover: None,
             tab_icons,
+            alert,
             run_hover: false,
             run_cache: Default::default(),
             tab_bar_keys: (0, 0),
@@ -2482,7 +2507,7 @@ impl State {
                     self.dock_changed();
                     self.show(format!("Layout “{name}”"));
                 }
-                None => self.show(format!("Layout “{name}” could not be read")),
+                None => self.warn(format!("Layout “{name}” could not be read")),
             },
             _ => {}
         }
@@ -2837,6 +2862,14 @@ impl State {
         self.message = Some((msg.into(), Instant::now()));
     }
 
+    /// An error that must not be missed: a card above the status bar, and the status text.
+    fn warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.alert.show(self.renderer.font_system(), self.ui_font, &self.family, &self.theme, &msg);
+        self.show(msg);
+        self.window.request_redraw();
+    }
+
     /// Returns true if `what` was armed for `index` within the last seconds; otherwise arms it.
     fn confirm(&mut self, what: &'static str, index: usize, msg: &str) -> bool {
         if self
@@ -3172,7 +3205,7 @@ impl State {
             return;
         }
         if let Err(e) = trash::delete(path) {
-            self.show(format!("Could not move to the recycle bin: {e}"));
+            self.warn(format!("Could not move to the recycle bin: {e}"));
             return;
         }
         while let Some(i) = self.tabs.iter().position(&inside) {
@@ -3398,14 +3431,14 @@ impl State {
                 match Document::open(path) {
                     Ok(d) => d,
                     Err(e) => {
-                        self.show(format!("{} cannot be opened: {e}", file_name(path)));
+                        self.warn(format!("{} cannot be opened: {e}", file_name(path)));
                         return;
                     }
                 }
             } else {
                 let mut d = Document::default();
                 if let Err(e) = d.save_as(path.to_path_buf()) {
-                    self.show(format!("{} cannot be created: {e}", file_name(path)));
+                    self.warn(format!("{} cannot be created: {e}", file_name(path)));
                     return;
                 }
                 d
@@ -3681,7 +3714,7 @@ impl State {
                     self.git.refresh_status();
                 }
             }
-            Err(e) => self.show(format!("Save failed: {e}")),
+            Err(e) => self.warn(format!("Save failed: {e}")),
         }
     }
 
@@ -3781,7 +3814,7 @@ impl State {
                     ex.reveal(&path);
                 }
             }
-            Err(e) => self.show(format!("Save failed: {e}")),
+            Err(e) => self.warn(format!("Save failed: {e}")),
         }
     }
 
@@ -6517,7 +6550,7 @@ impl State {
                     self.after_files_changed();
                     self.git.refresh_status();
                 }
-                R::Discarded(Err(e)) => self.show(format!("Discard failed: {e}")),
+                R::Discarded(Err(e)) => self.warn(format!("Discard failed: {e}")),
                 R::Status(Ok(status)) => {
                     // Changed files show in git colors in the explorer.
                     if let (Some(repo), Some(ex)) = (self.git.repo.clone(), &mut self.explorer) {
@@ -9451,11 +9484,13 @@ impl State {
         let active = self.active;
         if let Some(t) = self.tabs.get_mut(active) {
             t.focused = typing_here;
+            t.minimap_hidden = false;
         }
         if let Some(sp) = &mut self.split
             && let Some(t) = sp.tabs.get_mut(sp.active)
         {
             t.focused = false;
+            t.minimap_hidden = true;
         }
         if !self.terminal_started && self.panel_shown(Panel::Terminal) {
             self.start_terminal();
@@ -9983,6 +10018,7 @@ impl State {
             let top = l.tabs.y + l.tabs.h * 0.5;
             self.palette.draw(theme, self.ui_font, s.w, top, scale, &mut overlay, &mut overlay_text);
         }
+        self.alert.draw(theme, self.ui_font, s.w, s.y, scale, &mut overlay_cards, &mut overlay_text);
 
         let scene = Scene {
             background: if self.zen { theme.background } else { theme.frame },

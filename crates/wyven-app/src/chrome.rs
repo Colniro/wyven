@@ -126,22 +126,6 @@ pub fn file_badge(name: &str, dark: bool) -> (&'static str, Rgba) {
     }
 }
 
-/// An icon for a file in the explorer (Segoe Fluent Icons) and its color.
-pub fn file_icon(name: &str, dark: bool) -> (char, Rgba) {
-    let (_, color) = file_badge(name, dark);
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let icon = match ext.as_str() {
-        "cs" | "csx" | "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "py" | "html" | "htm" | "css"
-        | "scss" | "less" | "xaml" | "axaml" | "ps1" | "psm1" | "sh" | "bat" | "cmd" => '\u{E943}', // code
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" => '\u{EB9F}', // picture
-        "json" | "jsonc" | "toml" | "csproj" | "sln" | "slnx" | "props" | "targets" | "config" | "xml" | "lock" | "yml" | "yaml" => '\u{E713}', // settings
-        "gitignore" | "gitattributes" => ICON_GIT,
-        "md" | "markdown" | "txt" | "log" => '\u{E8A5}', // document
-        _ => '\u{E7C3}', // page
-    };
-    (icon, color)
-}
-
 pub const ICON_FOLDER: char = '\u{E8B7}';
 pub const ICON_FOLDER_OPEN: char = '\u{E838}';
 

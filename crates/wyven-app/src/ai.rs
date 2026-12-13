@@ -158,7 +158,7 @@ impl AiAssist {
         } else if !self.enabled {
             "✦ AI off".into()
         } else {
-            format!("✦ {}", self.backend.display())
+            "✦ AI".into()
         }
     }
 

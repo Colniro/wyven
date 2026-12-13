@@ -452,11 +452,12 @@ impl Explorer {
                 let icon = if row.expanded { crate::chrome::ICON_FOLDER_OPEN } else { crate::chrome::ICON_FOLDER };
                 spans.push((icon.to_string(), crate::chrome::panel_color(crate::dock::Panel::Search, theme.dark), true));
                 let color = if changed { theme.git_modified.with_alpha(0xE0) } else { theme.panel_text };
-                spans.push((format!(" {}\n", row.name), color, false));
+                spans.push((format!("  {}\n", row.name), color, false));
             } else {
                 // An icon in the file type's color; the open file in the accent color, changed
                 // files in git colors with their letter at the right.
-                let (icon, icon_color) = crate::chrome::file_icon(&row.name, theme.dark);
+                // The same colored badge as on the file's tab ("RS", "C#", "{}" …).
+                let (badge, badge_color) = crate::chrome::file_badge(&row.name, theme.dark);
                 let kind = self.git.get(&row.path.to_string_lossy().to_lowercase()).copied();
                 let color = match kind {
                     _ if Some(row.path.as_path()) == active => theme.accent,
@@ -465,7 +466,7 @@ impl Explorer {
                 };
                 closes.push((kind.map_or("\n".into(), |k| format!("{}\n", k.letter())), kind.map_or(theme.panel_dim, git_color)));
                 spans.push((format!("{indent}  "), theme.panel_dim, false));
-                spans.push((icon.to_string(), icon_color, true));
+                spans.push((badge.to_string(), badge_color, false));
                 spans.push((format!(" {}\n", row.name), color, false));
             }
         }

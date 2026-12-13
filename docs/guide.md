@@ -234,6 +234,9 @@ levels have thin guides (settings "Bracket pair colors", "Indent guides", "Color
 **Open files come back.** Each project remembers its open files with cursor, scroll position
 and split; opening the project again brings them back (files without a name are not kept).
 Only the editor half with the keyboard focus shows a caret, so you always see where typing goes.
+Errors that must not be missed (a file that cannot be saved, opened or deleted) show as a card
+above the status bar for a few seconds; a click closes it. The minimap only shows where the code
+keeps about 90 columns next to it, and in a split only in the focused half.
 
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open

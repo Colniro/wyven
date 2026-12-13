@@ -378,6 +378,8 @@ pub struct EditorView {
     pub show_cursor: bool,
     /// The keyboard focus is in this editor: only then the caret is drawn, so one place types.
     pub focused: bool,
+    /// The other half of a split: no minimap, so it does not show twice.
+    pub minimap_hidden: bool,
     syntax: Option<Syntax>,
     pub scroll_line: usize,
     pub scroll_x: f32,
@@ -596,6 +598,7 @@ impl EditorView {
             disk_mtime: None,
             show_cursor: true,
             focused: true,
+            minimap_hidden: false,
             syntax,
             scroll_line: 0,
             scroll_x: 0.0,
@@ -1043,7 +1046,8 @@ impl EditorView {
             MinimapMode::Bar => MINI_BAR_W,
             MinimapMode::Off => return 0.0,
         } * self.scale;
-        if self.area.w < w * 5.0 { 0.0 } else { w.round() }
+        // Only where the code keeps about 90 columns next to it.
+        if self.minimap_hidden || self.area.w < w + self.font.cell_w * 90.0 { 0.0 } else { w.round() }
     }
 
     /// Right edge of the text (left edge of the minimap).
