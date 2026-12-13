@@ -1,12 +1,14 @@
 //! A small Debug Adapter Protocol client.
 //!
-//! The adapter (netcoredbg) runs as a child process and talks DAP over stdin/stdout: the same
-//! `Content-Length` framing as LSP, but with `seq`/`type` messages. A reader thread hands every
-//! message to a callback, so the UI thread never waits for the debugger.
+//! The adapter runs as a child process and talks DAP over stdin/stdout (netcoredbg, debugpy), or
+//! listens on a TCP port (js-debug): the same `Content-Length` framing as LSP, but with
+//! `seq`/`type` messages. A reader thread hands every message to a callback, so the UI thread
+//! never waits for the debugger.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,27 +21,61 @@ pub enum Incoming {
     Response { request_seq: i64, command: String, result: Result<Value, String> },
     /// The adapter asks the client something (e.g. `runInTerminal`).
     Request { seq: i64, command: String, arguments: Value },
-    /// The adapter process ended.
+    /// The adapter process ended (or closed the connection).
     Exited,
 }
 
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
 pub struct Client {
-    stdin: Arc<Mutex<ChildStdin>>,
-    child: Child,
+    writer: Writer,
+    /// The adapter process (none for a TCP connection).
+    child: Option<Child>,
+    /// The connection (closed on kill).
+    stream: Option<TcpStream>,
     seq: AtomicI64,
+}
+
+fn start_reader(read: impl Read + Send + 'static, sink: impl Fn(Incoming) + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new().name("dap-out".into()).spawn(move || {
+        let mut reader = BufReader::new(read);
+        loop {
+            match read_message(&mut reader) {
+                Ok(Some(msg)) => {
+                    if let Some(incoming) = classify(msg) {
+                        sink(incoming);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("dap: read error: {e}");
+                    break;
+                }
+            }
+        }
+        sink(Incoming::Exited);
+    })?;
+    Ok(())
 }
 
 impl Client {
     /// Starts the adapter. `sink` is called on the reader thread for every message.
-    pub fn spawn(
+    pub fn spawn(program: &Path, args: &[&str], cwd: &Path, sink: impl Fn(Incoming) + Send + 'static) -> io::Result<Self> {
+        Self::spawn_with_env(program, args, cwd, &[], sink)
+    }
+
+    /// Starts the adapter with extra environment variables.
+    pub fn spawn_with_env(
         program: &Path,
         args: &[&str],
         cwd: &Path,
+        env: &[(String, String)],
         sink: impl Fn(Incoming) + Send + 'static,
     ) -> io::Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -52,32 +88,23 @@ impl Client {
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("piped stdin")));
-
-        std::thread::Builder::new().name("dap-out".into()).spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_message(&mut reader) {
-                    Ok(Some(msg)) => {
-                        if let Some(incoming) = classify(msg) {
-                            sink(incoming);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        log::warn!("dap: read error: {e}");
-                        break;
-                    }
-                }
-            }
-            sink(Incoming::Exited);
-        })?;
+        let stdin: Box<dyn Write + Send> = Box::new(child.stdin.take().expect("piped stdin"));
+        start_reader(stdout, sink)?;
         std::thread::Builder::new().name("dap-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 log::debug!("dap stderr: {line}");
             }
         })?;
-        Ok(Self { stdin, child, seq: AtomicI64::new(1) })
+        Ok(Self { writer: Arc::new(Mutex::new(stdin)), child: Some(child), stream: None, seq: AtomicI64::new(1) })
+    }
+
+    /// Connects to an adapter that listens on a TCP port (js-debug's DAP server).
+    pub fn connect(addr: &str, sink: impl Fn(Incoming) + Send + 'static) -> io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_nodelay(true)?;
+        start_reader(stream.try_clone()?, sink)?;
+        let writer: Box<dyn Write + Send> = Box::new(stream.try_clone()?);
+        Ok(Self { writer: Arc::new(Mutex::new(writer)), child: None, stream: Some(stream), seq: AtomicI64::new(1) })
     }
 
     fn send(&self, mut msg: Value) -> i64 {
@@ -85,8 +112,8 @@ impl Client {
         msg["seq"] = json!(seq);
         let body = msg.to_string();
         log::debug!("dap -> {body}");
-        let mut stdin = self.stdin.lock().unwrap();
-        let result = write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).and_then(|_| stdin.flush());
+        let mut w = self.writer.lock().unwrap();
+        let result = write!(w, "Content-Length: {}\r\n\r\n{}", body.len(), body).and_then(|_| w.flush());
         if let Err(e) = result {
             log::warn!("dap: write failed: {e}");
         }
@@ -110,13 +137,18 @@ impl Client {
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+        }
+        if let Some(s) = &self.stream {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.kill();
     }
 }
 

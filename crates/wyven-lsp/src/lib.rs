@@ -232,7 +232,8 @@ pub fn initialize_params(root: &Path, process_id: u32) -> Value {
                 "configuration": true,
                 "workspaceFolders": true,
                 "applyEdit": true,
-                "workspaceEdit": { "documentChanges": true }
+                "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename"] },
+                "executeCommand": { "dynamicRegistration": false }
             },
             "window": { "workDoneProgress": true },
             "textDocument": {
@@ -253,7 +254,23 @@ pub fn initialize_params(root: &Path, process_id: u32) -> Value {
                 "inlayHint": { "dynamicRegistration": false },
                 "codeLens": { "dynamicRegistration": false },
                 "formatting": {},
-                "rename": { "prepareSupport": false }
+                "rename": { "prepareSupport": false },
+                // Without literal support servers answer with bare commands only.
+                "codeAction": {
+                    "dynamicRegistration": false,
+                    "isPreferredSupport": true,
+                    "disabledSupport": true,
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit"] },
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": [
+                                "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                "refactor.rewrite", "refactor.move", "source", "source.organizeImports", "source.fixAll"
+                            ]
+                        }
+                    }
+                }
             }
         }
     })

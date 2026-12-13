@@ -40,6 +40,11 @@ pub struct Scene<'a> {
     pub over: &'a [Quad],
     /// Rounded shapes in front of the text: corner masks and outlines of the cards.
     pub masks: &'a [RoundRect],
+    /// Panels floating over the editor (compact mode): their cards, rectangles and text,
+    /// above the masks and below the popups.
+    pub float_cards: &'a [RoundRect],
+    pub float: &'a [Quad],
+    pub float_text: &'a [TextBlock<'a>],
     /// Rounded boxes and shadows of floating popups, below `overlay`.
     pub overlay_cards: &'a [RoundRect],
     /// Floating boxes (menus, popups): drawn last, above everything else.
@@ -111,6 +116,7 @@ pub struct Renderer {
     atlas: TextAtlas,
     text_renderer: TextRenderer,
     overlay_text_renderer: TextRenderer,
+    float_text_renderer: TextRenderer,
     quads: QuadPipeline,
 
     // Keep the window last so it is dropped after the surface.
@@ -230,6 +236,8 @@ impl Renderer {
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let overlay_text_renderer =
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
+        let float_text_renderer =
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
 
         let quads = QuadPipeline::new(&device, format);
 
@@ -248,6 +256,7 @@ impl Renderer {
             atlas,
             text_renderer,
             overlay_text_renderer,
+            float_text_renderer,
             window,
         }
     }
@@ -346,6 +355,8 @@ impl Renderer {
                 Layer::Rounds(scene.masks),
                 Layer::Rounds(scene.overlay_cards),
                 Layer::Quads(scene.overlay),
+                Layer::Rounds(scene.float_cards),
+                Layer::Quads(scene.float),
             ],
         );
         fn to_area<'a>(b: &TextBlock<'a>, width: u32, height: u32) -> TextArea<'a> {
@@ -364,6 +375,7 @@ impl Renderer {
         for (renderer, blocks) in [
             (&mut self.text_renderer, scene.text),
             (&mut self.overlay_text_renderer, scene.overlay_text),
+            (&mut self.float_text_renderer, scene.float_text),
         ] {
             if let Err(e) = renderer.prepare(
                 &self.device,
@@ -439,6 +451,15 @@ impl Renderer {
             }
             self.quads.render(&mut pass, ranges[2].clone());
             self.quads.render(&mut pass, ranges[3].clone());
+            // Floating panels: above the editor, below popups.
+            self.quads.render(&mut pass, ranges[6].clone());
+            self.quads.render(&mut pass, ranges[7].clone());
+            if let Err(e) = self
+                .float_text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass)
+            {
+                log::error!("float text render failed: {e}");
+            }
             self.quads.render(&mut pass, ranges[4].clone());
             self.quads.render(&mut pass, ranges[5].clone());
             if let Err(e) = self

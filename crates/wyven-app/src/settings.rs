@@ -71,6 +71,12 @@ word_wrap = false
 inlay_hints = true
 # "3 references" above classes and methods; a click lists them (Alt → v → l)
 code_lens = true
+# Ctrl+S formats the file first: Prettier (when the project has it), Ruff or Black for Python,
+# else the language server (Alt → c → f formats any time)
+format_on_save = false
+# Ruff (Python) and ESLint (JavaScript/TypeScript, when the project has it) check files when they
+# are opened and saved; their findings show like the language server's
+lint = true
 
 [ui]
 # Size of the interface font (explorer, tabs, status bar) relative to the code font
@@ -79,6 +85,12 @@ font_scale = 0.93
 explorer_width = 30
 # Show RAM and key-to-frame time in the status bar
 show_metrics = false
+# Compact mode: explorer and activity bar hidden, they float in at the left edge (Alt → v → k)
+compact = false
+# Font of the interface (tabs, explorer, menus, status bar); "" = the code font
+font_family = "Segoe UI"
+# Short movements: popups, the compact side bar, smooth wheel scrolling (about 100 ms)
+animations = true
 
 [ai]
 # AI suggestions while typing (Tab accepts, Ctrl+→ one word, Esc dismisses).
@@ -113,6 +125,18 @@ height = 35
 url = ""
 # Check automatically (at most once a day). "Help: Check for Updates" always works.
 check = true
+
+# Language servers. Wyven finds these by itself: Roslyn (C#), TypeScript, HTML/CSS/JSON,
+# Pyright or pylsp (Python), rust-analyzer, clangd (C/C++), gopls (Go), Eclipse JDT LS (Java),
+# Intelephense (PHP), bash-language-server, yaml-language-server. A missing one: open a file of
+# that language and press Alt → c → i to install it; Alt → c → s restarts the server.
+# Your own server for a language (name or VS Code id, e.g. python, cpp, toml, markdown):
+# [lsp.toml]
+# command = "taplo"
+# args = ["lsp", "stdio"]
+# Switch a language's server off:
+# [lsp.php]
+# enabled = false
 "#;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -125,6 +149,8 @@ pub struct Settings {
     pub terminal: TerminalSettings,
     pub ai: AiSettings,
     pub update: UpdateSettings,
+    /// Language servers per language: `[lsp.go] command = "gopls"`.
+    pub lsp: std::collections::BTreeMap<String, crate::servers::CustomServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -227,6 +253,8 @@ pub struct EditorSettings {
     pub word_wrap: bool,
     pub inlay_hints: bool,
     pub code_lens: bool,
+    pub format_on_save: bool,
+    pub lint: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -235,6 +263,12 @@ pub struct UiSettings {
     pub font_scale: f32,
     pub explorer_width: f32,
     pub show_metrics: bool,
+    /// Explorer and activity bar hidden; they float in over the code at the left edge.
+    pub compact: bool,
+    /// Font of the interface (tabs, explorer, menus, status bar); empty = the code font.
+    pub font_family: String,
+    /// Short movements (popups, the compact side bar, wheel scrolling); never while typing.
+    pub animations: bool,
 }
 
 impl Default for Settings {
@@ -247,6 +281,7 @@ impl Default for Settings {
             terminal: TerminalSettings::default(),
             ai: AiSettings::default(),
             update: UpdateSettings::default(),
+            lsp: Default::default(),
         }
     }
 }
@@ -259,13 +294,13 @@ impl Default for FontSettings {
 
 impl Default for EditorSettings {
     fn default() -> Self {
-        Self { tab_width: 4, indent: "spaces".into(), auto_complete: true, auto_save: true, auto_close: true, hints_delay_ms: 4000, brace_new_line: "csharp".into(), bracket_colors: true, colored_comments: true, runtime_checks: true, auto_usings: true, indent_guides: true, color_preview: true, auto_save_delay_ms: 1000, hover: true, minimap: "blocks".into(), sticky_scroll: true, word_wrap: false, inlay_hints: true, code_lens: true }
+        Self { tab_width: 4, indent: "spaces".into(), auto_complete: true, auto_save: true, auto_close: true, hints_delay_ms: 4000, brace_new_line: "csharp".into(), bracket_colors: true, colored_comments: true, runtime_checks: true, auto_usings: true, indent_guides: true, color_preview: true, auto_save_delay_ms: 1000, hover: true, minimap: "blocks".into(), sticky_scroll: true, word_wrap: false, inlay_hints: true, code_lens: true, format_on_save: false, lint: true }
     }
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false }
+        Self { font_scale: 0.93, explorer_width: 30.0, show_metrics: false, compact: false, font_family: "Segoe UI".into(), animations: true }
     }
 }
 

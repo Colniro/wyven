@@ -407,6 +407,10 @@ impl Document {
     /// `if (x) {|}` becomes `if (x)` / `{` / `    |` / `}`.
     pub fn newline_with(&mut self, brace_own_line: bool) {
         let unit = self.indent_unit.clone();
+        // Python and YAML open a block with a `:` at the end of the line.
+        let colon_opens = self.path().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(e.to_ascii_lowercase().as_str(), "py" | "pyw" | "pyi" | "yml" | "yaml")
+        });
         self.replace_each(EditKind::Other, true, |rope, r| {
             if brace_own_line && r.is_empty() {
                 let line = rope.char_to_line(r.from());
@@ -438,7 +442,7 @@ impl Document {
                 .map(|i| rope.char(i))
                 .find(|c| !c.is_whitespace());
             let after = (r.to() < rope.len_chars()).then(|| rope.char(r.to()));
-            let opens = matches!(before, Some('{' | '(' | '['));
+            let opens = matches!(before, Some('{' | '(' | '[')) || (colon_opens && before == Some(':'));
             let closes = matches!(
                 (before, after),
                 (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))

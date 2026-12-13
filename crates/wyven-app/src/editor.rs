@@ -376,8 +376,18 @@ pub struct EditorView {
     disk_mtime: Option<std::time::SystemTime>,
     /// Draw cursor and current-line highlight (off in the diff view).
     pub show_cursor: bool,
+    /// The keyboard focus is in this editor: only then the caret is drawn, so one place types.
+    pub focused: bool,
+    /// The other half of a split: no minimap, so it does not show twice.
+    pub minimap_hidden: bool,
+    /// Opened with one click in the explorer: the next such click replaces it, until it is
+    /// edited or opened with a double click (its name is in italics).
+    pub preview: bool,
     syntax: Option<Syntax>,
     pub scroll_line: usize,
+    /// Pixels the first line is scrolled past the top (0 ≤ it < a line): touchpads scroll by
+    /// pixels, not whole lines.
+    scroll_px: f32,
     pub scroll_x: f32,
     area: Rect,
     font: FontMetrics,
@@ -421,6 +431,8 @@ pub struct EditorView {
     fold_buf: Buffer,
     /// Breakpoint lines (0-based, sorted).
     breakpoints: Vec<usize>,
+    /// Breakpoints with a condition or log message, by line (the others are plain).
+    bp_extra: std::collections::BTreeMap<usize, crate::debug::Bp>,
     /// Line where the debugger is paused.
     debug_line: Option<usize>,
     /// Bumped when breakpoints, the debug line or the AI suggestion change.
@@ -434,6 +446,11 @@ pub struct EditorView {
     /// CodeLens rows, sorted by line; shown when `show_code_lens`.
     lenses: Vec<CodeLens>,
     pub show_code_lens: bool,
+    /// Merge conflicts in the text (`<<<<<<<` … `>>>>>>>`) and the version they were read at.
+    conflicts: Vec<crate::merge::Conflict>,
+    conflicts_version: Option<u64>,
+    /// Line where the language server offers code actions (shown while the cursor is on it).
+    lightbulb: Option<usize>,
     /// Brackets colored by nesting depth.
     pub bracket_colors: bool,
     /// Thin lines at each indentation level.
@@ -586,8 +603,12 @@ impl EditorView {
             gutter_labels: None,
             disk_mtime: None,
             show_cursor: true,
+            focused: true,
+            minimap_hidden: false,
+            preview: false,
             syntax,
             scroll_line: 0,
+            scroll_px: 0.0,
             scroll_x: 0.0,
             area: Rect::default(),
             font,
@@ -618,6 +639,7 @@ impl EditorView {
             gutter_hover: false,
             fold_buf,
             breakpoints: Vec::new(),
+            bp_extra: std::collections::BTreeMap::new(),
             debug_line: None,
             marks_gen: 0,
             mark_buf,
@@ -626,6 +648,9 @@ impl EditorView {
             show_inlay_hints: false,
             lenses: Vec::new(),
             show_code_lens: false,
+            conflicts: Vec::new(),
+            conflicts_version: None,
+            lightbulb: None,
             bracket_colors: true,
             indent_guides: true,
             color_preview: true,
@@ -816,7 +841,7 @@ impl EditorView {
             None if line >= self.scroll_line => self.rows_between(self.scroll_line, line) as f32,
             None => -(self.rows_between(line, self.scroll_line) as f32),
         };
-        let y = self.area.y + rows * self.font.line_h;
+        let y = self.top() + rows * self.font.line_h;
         (x, y)
     }
 
@@ -1006,7 +1031,40 @@ impl EditorView {
 
     /// Visible line count (the last one may be cut off).
     pub fn rows(&self) -> usize {
-        ((self.area.h / self.font.line_h).ceil() as usize).max(1)
+        // One more when the first line is partly scrolled away.
+        ((self.area.h / self.font.line_h).ceil() as usize).max(1) + usize::from(self.scroll_px > 0.0)
+    }
+
+    /// Screen y of the first row (above the area by the pixels scrolled past it).
+    fn top(&self) -> f32 {
+        self.area.y - self.scroll_px
+    }
+
+    /// Scrolls by pixels (a touchpad); positive goes down in the file.
+    pub fn scroll_pixels(&mut self, dy: f32) {
+        let lh = self.font.line_h;
+        let mut px = self.scroll_px + dy;
+        while px >= lh {
+            let before = self.scroll_line;
+            self.scroll_by(1);
+            if self.scroll_line == before {
+                px = 0.0;
+                break;
+            }
+            px -= lh;
+        }
+        while px < 0.0 {
+            if self.scroll_line == 0 {
+                px = 0.0;
+                break;
+            }
+            self.scroll_by(-1);
+            px += lh;
+        }
+        if self.scroll_line + 1 >= self.doc.text().len_lines() {
+            px = 0.0;
+        }
+        self.scroll_px = px;
     }
 
     fn full_rows(&self) -> usize {
@@ -1029,7 +1087,8 @@ impl EditorView {
             MinimapMode::Bar => MINI_BAR_W,
             MinimapMode::Off => return 0.0,
         } * self.scale;
-        if self.area.w < w * 5.0 { 0.0 } else { w.round() }
+        // Only where the code keeps about 90 columns next to it.
+        if self.minimap_hidden || self.area.w < w + self.font.cell_w * 90.0 { 0.0 } else { w.round() }
     }
 
     /// Right edge of the text (left edge of the minimap).
@@ -1134,6 +1193,8 @@ impl EditorView {
 
     /// Call after every command that may have changed the text.
     pub fn after_edit(&mut self) {
+        // Asked again for the changed text.
+        self.set_lightbulb(None);
         let edits = self.doc.take_edits();
         self.shift_folds(&edits);
         self.shift_breakpoints(&edits);
@@ -1188,6 +1249,7 @@ impl EditorView {
         let top_margin = (margin + self.sticky.len()).min(rows / 2);
         if line < self.scroll_line || self.rows_between(self.scroll_line, line) < top_margin {
             self.scroll_line = self.back_visible(line, top_margin);
+            self.scroll_px = 0.0;
         } else if self.rows_between(self.scroll_line, line) + margin >= rows {
             self.scroll_line = self.back_visible(line, rows - margin - 1);
         }
@@ -1220,7 +1282,7 @@ impl EditorView {
     /// Text position under a window coordinate.
     pub fn hit_test(&self, x: f32, y: f32) -> usize {
         let rope = self.doc.text();
-        let row = ((y - self.area.y) / self.font.line_h).floor().max(0.0) as usize;
+        let row = ((y - self.top()) / self.font.line_h).floor().max(0.0) as usize;
         let map = self.row_map();
         let (line, kind) = map
             .at(row)
@@ -1277,7 +1339,99 @@ impl EditorView {
 
     /// Rows above a line: its CodeLens.
     fn rows_above(&self, line: usize) -> usize {
-        usize::from(self.show_code_lens && self.lenses.binary_search_by_key(&line, |l| l.line).is_ok())
+        usize::from(self.conflict_starting(line).is_some() || (self.show_code_lens && self.lenses.binary_search_by_key(&line, |l| l.line).is_ok()))
+    }
+
+    // ----- merge conflicts -----
+
+    /// Reads the conflicts again when the text changed.
+    pub fn sync_conflicts(&mut self) {
+        let version = self.doc.version();
+        if self.conflicts_version == Some(version) {
+            return;
+        }
+        self.conflicts_version = Some(version);
+        let found = crate::merge::find(self.doc.text());
+        if found != self.conflicts {
+            self.conflicts = found;
+            self.marks_gen += 1;
+        }
+    }
+
+    pub fn conflicts(&self) -> &[crate::merge::Conflict] {
+        &self.conflicts
+    }
+
+    fn conflict_starting(&self, line: usize) -> Option<usize> {
+        self.conflicts.binary_search_by_key(&line, |c| c.start).ok()
+    }
+
+    /// The choice under a window position on a conflict's actions row: the conflict and how.
+    pub fn conflict_action_at(&self, x: f32, y: f32) -> Option<(usize, crate::merge::Resolution)> {
+        let a = self.area;
+        if x < a.x + self.gutter_w() || x >= self.text_right() || y < a.y + self.sticky_h() || y >= a.y + a.h {
+            return None;
+        }
+        let row = ((y - a.y) / self.font.line_h) as usize;
+        let (line, kind) = self.row_map().at(row)?;
+        if kind != RowKind::Lens {
+            return None;
+        }
+        let i = self.conflict_starting(line)?;
+        let col = ((x - self.text_x() + self.scroll_x) / self.font.cell_w).max(0.0) as usize;
+        let indent = self.indent_cols(line);
+        crate::merge::action_at(col.checked_sub(indent)?).map(|how| (i, how))
+    }
+
+    /// Width of a line's indentation in cells (tabs expanded).
+    fn indent_cols(&self, line: usize) -> usize {
+        let tab = self.doc.tab_width;
+        self.doc.text().line(line).chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { tab } else { 1 }).sum()
+    }
+
+    /// Replaces conflict `i` by the chosen side(s).
+    pub fn resolve_conflict(&mut self, i: usize, how: crate::merge::Resolution) -> bool {
+        self.sync_conflicts();
+        let Some(c) = self.conflicts.get(i).cloned() else { return false };
+        let rope = self.doc.text();
+        let (start, end) = c.range(rope);
+        let text = c.resolved(rope, how);
+        self.doc.replace_range(start, end, &text);
+        let pos = start.min(self.doc.text().len_chars());
+        self.doc.set_selection(wyven_buffer::Selection::point(pos));
+        self.after_edit();
+        self.sync_conflicts();
+        self.ensure_cursor_visible();
+        true
+    }
+
+    /// Resolves every conflict of the file the same way; returns how many.
+    pub fn resolve_all_conflicts(&mut self, how: crate::merge::Resolution) -> usize {
+        self.sync_conflicts();
+        let n = self.conflicts.len();
+        // From the end, so the earlier blocks keep their lines.
+        for i in (0..n).rev() {
+            self.resolve_conflict(i, how);
+        }
+        n
+    }
+
+    /// The next conflict after the cursor (or before it with `back`), wrapping around.
+    pub fn next_conflict(&mut self, back: bool) -> Option<usize> {
+        self.sync_conflicts();
+        if self.conflicts.is_empty() {
+            return None;
+        }
+        let line = self.doc.text().char_to_line(self.doc.selection().primary().head);
+        let i = if back {
+            self.conflicts.iter().rposition(|c| c.start < line).unwrap_or(self.conflicts.len() - 1)
+        } else {
+            self.conflicts.iter().position(|c| c.start > line).unwrap_or(0)
+        };
+        let start = self.conflicts[i].start;
+        let pos = self.doc.text().line_to_char(start);
+        self.jump_to(pos);
+        Some(i)
     }
 
     /// Rows below a line: the further lines of an AI suggestion.
@@ -1440,9 +1594,40 @@ impl EditorView {
         lines.sort_unstable();
         lines.dedup();
         if lines != self.breakpoints {
+            self.bp_extra.retain(|l, _| lines.binary_search(l).is_ok());
             self.breakpoints = lines;
             self.marks_gen += 1;
         }
+    }
+
+    /// All breakpoints with their conditions and messages.
+    pub fn breakpoint_specs(&self) -> Vec<crate::debug::Bp> {
+        self.breakpoints.iter().map(|&l| self.bp_extra.get(&l).cloned().unwrap_or_else(|| crate::debug::Bp::at(l))).collect()
+    }
+
+    pub fn set_breakpoint_specs(&mut self, bps: Vec<crate::debug::Bp>) {
+        self.set_breakpoints(bps.iter().map(|b| b.line).collect());
+        self.bp_extra = bps.into_iter().filter(|b| b.condition.is_some() || b.log.is_some()).map(|b| (b.line, b)).collect();
+        self.marks_gen += 1;
+    }
+
+    /// The breakpoint on `line`, if there is one.
+    pub fn breakpoint_at(&self, line: usize) -> Option<crate::debug::Bp> {
+        self.breakpoints.binary_search(&line).ok()?;
+        Some(self.bp_extra.get(&line).cloned().unwrap_or_else(|| crate::debug::Bp::at(line)))
+    }
+
+    /// Sets (adds or changes) the breakpoint on `bp.line`.
+    pub fn set_breakpoint(&mut self, bp: crate::debug::Bp) {
+        if let Err(i) = self.breakpoints.binary_search(&bp.line) {
+            self.breakpoints.insert(i, bp.line);
+        }
+        if bp.condition.is_some() || bp.log.is_some() {
+            self.bp_extra.insert(bp.line, bp);
+        } else {
+            self.bp_extra.remove(&bp.line);
+        }
+        self.marks_gen += 1;
     }
 
     /// F9 / click: adds or removes a breakpoint on `line`.
@@ -1471,12 +1656,14 @@ impl EditorView {
             return;
         }
         let mut lines = self.breakpoints.clone();
+        // Conditions and messages move with their line.
+        let mut extra: Vec<crate::debug::Bp> = self.bp_extra.values().cloned().collect();
         for e in edits {
             let (sr, or, nr) = (e.start_point.0, e.old_end_point.0, e.new_end_point.0);
             let delta = nr as isize - or as isize;
             // Text inserted at the very start of a line pushes that line down.
             let pushed = |l: usize| l == sr && sr == or && e.start_point.1 == 0 && nr > or;
-            for l in &mut lines {
+            for l in lines.iter_mut().chain(extra.iter_mut().map(|b| &mut b.line)) {
                 if *l > or || pushed(*l) {
                     *l = (*l as isize + delta) as usize;
                 } else if *l > sr {
@@ -1485,7 +1672,11 @@ impl EditorView {
                 }
             }
         }
+        self.bp_extra.clear();
         self.set_breakpoints(lines);
+        for b in extra {
+            self.bp_extra.entry(b.line).or_insert(b);
+        }
     }
 
     /// The line whose number was clicked (for toggling a breakpoint), if (x, y) is on a
@@ -1504,7 +1695,7 @@ impl EditorView {
         if !self.color_preview || !self.shows_colors() || !self.text_contains(x, y) {
             return None;
         }
-        let row = ((y - self.area.y) / self.font.line_h) as usize;
+        let row = ((y - self.top()) / self.font.line_h) as usize;
         let (line, kind) = self.row_map().at(row)?;
         if kind != RowKind::Text {
             return None;
@@ -1580,7 +1771,30 @@ impl EditorView {
             return (self.scroll_line == 0).then_some(self.area.y);
         }
         let row = map.row(line)?;
-        Some(self.area.y + (row + 1 + map.wrap_rows(line)) as f32 * self.font.line_h)
+        Some(self.top() + (row + 1 + map.wrap_rows(line)) as f32 * self.font.line_h)
+    }
+
+    /// Shows (or hides) the lightbulb on `line`.
+    pub fn set_lightbulb(&mut self, line: Option<usize>) {
+        if self.lightbulb != line {
+            self.lightbulb = line;
+            self.marks_gen += 1;
+        }
+    }
+
+    /// The line whose visible lightbulb is at (x, y).
+    pub fn lightbulb_at(&self, x: f32, y: f32) -> Option<usize> {
+        let line = self.lightbulb?;
+        let a = self.area;
+        let cursor_line = self.doc.text().char_to_line(self.doc.selection().primary().head);
+        if line != cursor_line || x < a.x || x >= a.x + self.font.cell_w * 2.0 || y < a.y + self.sticky_h() || y >= a.y + a.h {
+            return None;
+        }
+        let row = ((y - a.y) / self.font.line_h) as usize;
+        match self.row_map().at(row)? {
+            (l, RowKind::Text) if l == line && !self.breakpoints.contains(&l) && self.debug_line != Some(l) => Some(l),
+            _ => None,
+        }
     }
 
     pub fn line_number_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1899,6 +2113,7 @@ impl EditorView {
 
     /// Re-shapes the visible text if anything relevant changed.
     pub fn prepare(&mut self, fs: &mut FontSystem, theme: &Theme) {
+        self.sync_conflicts();
         if let Some(base) = &self.git_base {
             if self.git_marks_version != Some(self.doc.version()) {
                 self.git_marks = wyven_git::line_marks(base, &self.doc.text().to_string());
@@ -1936,6 +2151,9 @@ impl EditorView {
         let row_map = self.row_map();
         let lines = row_map.lines.clone();
         let lens_title = |line: usize| -> Option<&str> {
+            if self.conflicts.binary_search_by_key(&line, |c| c.start).is_ok() {
+                return Some(crate::merge::ACTIONS);
+            }
             if !self.show_code_lens {
                 return None;
             }
@@ -2135,7 +2353,13 @@ impl EditorView {
             let mark = if self.debug_line == Some(line) {
                 ("\u{27a4}\n", theme.accent)
             } else if self.breakpoints.binary_search(&line).is_ok() {
-                ("\u{25cf}\n", theme.error)
+                match self.bp_extra.get(&line) {
+                    Some(b) if b.log.is_some() => ("\u{25c6}\n", theme.error),
+                    Some(_) => ("\u{25c9}\n", theme.error),
+                    None => ("\u{25cf}\n", theme.error),
+                }
+            } else if self.lightbulb == Some(line) && line == current_line {
+                ("\u{1F4A1}\n", theme.warning)
             } else {
                 ("\n", theme.text)
             };
@@ -2207,7 +2431,10 @@ impl EditorView {
         let first = lines.first().copied().unwrap_or(0);
         let last = lines.last().map_or(first, |l| l + 1);
         let row_of = |line: usize| map.row(line);
-        let row_y = |row: usize| a.y + row as f32 * lh;
+        let top = self.top();
+        let row_y = |row: usize| top + row as f32 * lh;
+        // Quads drawn from here on are cut at the area (a partly scrolled first line).
+        let (under_from, over_from) = (under.len(), over.len());
         // Line and screen column (inlay hints included) of a char position.
         // Positions from servers (errors, hints) can be stale and past the end: clamp them.
         let col_of = |pos: usize| {
@@ -2237,6 +2464,22 @@ impl EditorView {
                 h: lh * (1 + map.wrap_rows(cur_line)) as f32,
                 color: theme.current_line,
             });
+        }
+
+        // Merge conflicts: current side green, incoming blue, markers stronger.
+        if !self.conflicts.is_empty() {
+            for &line in &lines {
+                let Some(row) = row_of(line) else { continue };
+                let Some(part) = self.conflicts.iter().find_map(|c| c.part(line)) else { continue };
+                let color = match part {
+                    crate::merge::Part::Marker => theme.gutter_text.with_alpha(0x30),
+                    crate::merge::Part::Current => theme.git_added.with_alpha(0x26),
+                    crate::merge::Part::Base => theme.gutter_text.with_alpha(0x18),
+                    crate::merge::Part::Incoming => theme.accent.with_alpha(0x26),
+                };
+                let h = lh * (1 + map.wrap_rows(line)) as f32;
+                under.push(Quad { x: text_left, y: row_y(row), w: text_right - text_left, h, color });
+            }
         }
 
         // The debugger's line, and a faint tint on breakpoint lines.
@@ -2309,7 +2552,7 @@ impl EditorView {
 
         let sticky_bottom = a.y + self.sticky_h();
         let cursor_w = (2.0 * scale).round().max(1.0);
-        for r in self.doc.selection().ranges() {
+        for r in self.doc.selection().ranges().iter().filter(|_| self.focused) {
             let (line, col) = col_of(r.head);
             let Some((row, col)) = map.place(line, col) else { continue };
             if row_y(row) < sticky_bottom {
@@ -2493,31 +2736,39 @@ impl EditorView {
         text.push(TextBlock {
             buffer: &self.gutter_buf,
             x: a.x + cw,
-            y: a.y,
+            y: top,
             color: theme.gutter_text,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.mark_buf,
             x: a.x + 0.1 * cw,
-            y: a.y,
+            y: top,
             color: theme.error,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.fold_buf,
             x: a.x + (self.gutter_cells as f32 + 1.2) * cw,
-            y: a.y,
+            y: top,
             color: theme.gutter_text,
             clip: Some([a.x as i32, code_top, text_left as i32, bottom]),
         });
         text.push(TextBlock {
             buffer: &self.text_buf,
             x: text_x,
-            y: a.y,
+            y: top,
             color: theme.text,
             clip: Some([text_left as i32, code_top, text_right as i32, bottom]),
         });
+        if self.scroll_px > 0.0 {
+            let (y0, y1) = (a.y, a.y + a.h);
+            for q in under[under_from..].iter_mut().chain(over[over_from..].iter_mut()) {
+                let (t, b) = (q.y.max(y0), (q.y + q.h).min(y1));
+                q.y = t;
+                q.h = (b - t).max(0.0);
+            }
+        }
         if !self.sticky.is_empty() {
             // Covers selections and highlights of the lines underneath.
             let h = self.sticky_h();
@@ -2849,6 +3100,90 @@ mod tests {
         let mut v = super::EditorView::virtual_doc("t", text, "a.cs", &mut fs, font, "monospace".into());
         v.set_area(super::Rect { x: 0.0, y: 0.0, w: 800.0, h: 400.0 });
         v
+    }
+
+    #[test]
+    fn lightbulb_shows_on_the_cursor_line_only() {
+        let mut v = view("a
+b
+c
+");
+        v.doc.set_cursor(2);
+        v.set_lightbulb(Some(1));
+        let (x, y) = (v.area.x + 4.0, 1.5 * 20.0);
+        assert_eq!(v.lightbulb_at(x, y), Some(1));
+        assert_eq!(v.lightbulb_at(x, 0.5 * 20.0), None, "another line");
+        assert_eq!(v.lightbulb_at(v.text_x() + 8.0, y), None, "in the text");
+        // The cursor leaves the line: hidden; a breakpoint there wins.
+        v.doc.set_cursor(0);
+        assert_eq!(v.lightbulb_at(x, y), None);
+        v.doc.set_cursor(2);
+        v.toggle_breakpoint(1);
+        assert_eq!(v.lightbulb_at(x, y), None);
+        v.toggle_breakpoint(1);
+        // Typing asks again: the bulb goes away.
+        v.doc.insert("x");
+        v.after_edit();
+        assert_eq!(v.lightbulb_at(x, y), None);
+    }
+
+    #[test]
+    fn merge_conflicts_get_an_actions_row_and_resolve() {
+        use crate::merge::Resolution;
+        use super::RowKind;
+        let text = "a
+<<<<<<< HEAD
+    mine
+=======
+    theirs
+>>>>>>> feature
+b
+<<<<<<< HEAD
+x
+=======
+y
+>>>>>>> f
+";
+        let mut v = view(text);
+        v.sync_conflicts();
+        assert_eq!(v.conflicts().len(), 2);
+        // The actions row comes before the `<<<<<<<` line.
+        let map = v.row_map();
+        assert_eq!(map.at(1), Some((1, RowKind::Lens)));
+        assert_eq!(map.at(2), Some((1, RowKind::Text)));
+        // A click on "Accept Incoming".
+        let y = 1.5 * 20.0;
+        let x_at = |col: f32| v.text_x() - v.scroll_x + col * 8.0 + 2.0;
+        assert_eq!(v.conflict_action_at(x_at(0.0), y), Some((0, Resolution::Current)));
+        assert_eq!(v.conflict_action_at(x_at(14.0), y), None, "between the choices");
+        assert_eq!(v.conflict_action_at(x_at(20.0), y), Some((0, Resolution::Incoming)));
+        assert_eq!(v.conflict_action_at(x_at(0.0), 2.5 * 20.0), None, "not on the text row");
+        assert!(v.resolve_conflict(0, Resolution::Incoming));
+        assert_eq!(v.doc.text().to_string(), "a
+    theirs
+b
+<<<<<<< HEAD
+x
+=======
+y
+>>>>>>> f
+");
+        assert_eq!(v.conflicts().len(), 1);
+        assert_eq!(v.row_map().at(3), Some((3, RowKind::Lens)), "the other block moved up");
+        // Undo brings the block back; "accept all" takes the same side everywhere.
+        v.doc.undo();
+        v.after_edit();
+        v.sync_conflicts();
+        assert_eq!(v.conflicts().len(), 2);
+        assert_eq!(v.resolve_all_conflicts(Resolution::Both), 2);
+        assert_eq!(v.doc.text().to_string(), "a
+    mine
+    theirs
+b
+x
+y
+");
+        assert!(v.conflicts().is_empty());
     }
 
     #[test]

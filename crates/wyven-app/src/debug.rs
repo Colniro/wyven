@@ -1,4 +1,5 @@
-//! Debugging .NET programs with netcoredbg.
+//! Debugging .NET programs with netcoredbg, Python with debugpy and Node.js with js-debug
+//! (those two are in `debug_adapters.rs`; F5 on a .py or .js file uses them).
 //!
 //! F5 builds the project (`dotnet build`), asks MSBuild for the built `.dll`, starts it with
 //! `dotnet` in its own console window and attaches netcoredbg. A tiny startup hook
@@ -22,6 +23,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use wyven_dap::{find_netcoredbg, json, Client, Incoming, Value};
 use wyven_render::{Attrs, Buffer, Family, FontSystem, Metrics, Quad, Rgba, Shaping, TextBlock, Wrap};
 
+use crate::debug_adapters::{self as da, ScriptKind};
 use crate::editor::{FontMetrics, Rect};
 use crate::theme::Theme;
 
@@ -45,10 +47,54 @@ pub enum DebugCmd {
     ShowPanel,
     AddWatch,
     Attach,
+    /// Installs the debugger for the open file's language (debugpy, js-debug, CodeLLDB, Delve).
+    InstallAdapter,
+    /// A breakpoint that stops only when a condition holds (Alt → d → c).
+    ConditionalBreakpoint,
+    /// A breakpoint that writes a message instead of stopping (Alt → d → l).
+    Logpoint,
 }
 
-/// Breakpoints by file: 0-based lines.
-pub type Breakpoints = BTreeMap<PathBuf, Vec<usize>>;
+/// A breakpoint: 0-based line, and optionally a condition (`i > 5`) or a log message
+/// (`i is {i}`: a logpoint, which does not stop).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bp {
+    pub line: usize,
+    pub condition: Option<String>,
+    pub log: Option<String>,
+}
+
+impl Bp {
+    pub fn at(line: usize) -> Self {
+        Self { line, ..Self::default() }
+    }
+
+    /// The gutter and panel mark: ● plain, ◉ conditional, ◆ logpoint.
+    pub fn mark(&self) -> &'static str {
+        if self.log.is_some() {
+            "\u{25c6}"
+        } else if self.condition.is_some() {
+            "\u{25c9}"
+        } else {
+            "\u{25cf}"
+        }
+    }
+
+    /// The breakpoint for `setBreakpoints`.
+    pub fn to_dap(&self) -> Value {
+        let mut b = json!({ "line": self.line + 1 });
+        if let Some(c) = &self.condition {
+            b["condition"] = json!(c);
+        }
+        if let Some(m) = &self.log {
+            b["logMessage"] = json!(m);
+        }
+        b
+    }
+}
+
+/// Breakpoints by file.
+pub type Breakpoints = BTreeMap<PathBuf, Vec<Bp>>;
 
 const HOOK_PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -99,7 +145,21 @@ struct Launch {
 
 enum Msg {
     Built(Result<Launch, String>),
-    Dap(Incoming),
+    /// A script's adapter is running (or why not).
+    Prepared(Result<Prepared, String>),
+    /// An adapter installed (the message to show).
+    Installed(String),
+    /// A message from the adapter connection with this id.
+    Dap(u64, Incoming),
+}
+
+/// A started script adapter.
+struct Prepared {
+    id: u64,
+    client: Client,
+    /// js-debug's server process and address.
+    server: Option<(Child, String)>,
+    launch: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +215,8 @@ pub enum DebugAction {
     Hover { text: String, x: f32, y: f32 },
     /// The session ended.
     Ended,
+    /// Text from the program or a logpoint (for Problems → Output).
+    Output(String),
 }
 
 /// Rows of the panel.
@@ -165,7 +227,7 @@ enum Row {
     Var(usize),
     Watch(usize),
     Frame(usize),
-    Breakpoint(PathBuf, usize),
+    Breakpoint(PathBuf, Bp),
 }
 
 /// What the app should do after input in the panel.
@@ -198,6 +260,17 @@ pub struct Debugger {
     attach_pid: Option<u32>,
     /// Ctrl+F5: build and start, but without the debugger.
     run_only: bool,
+    /// The connection requests go to, by id (messages of older connections are dropped).
+    client_id: u64,
+    next_id: u64,
+    /// js-debug: the first connection, which starts child sessions for the program.
+    parent: Option<(u64, Client)>,
+    /// js-debug's server process and address.
+    server: Option<(Child, String)>,
+    /// Debugging a script (Python, Node) instead of a .NET program.
+    script: Option<ScriptKind>,
+    /// Sent after `initialize`: `launch` with these arguments (else `attach` to `attach_pid`).
+    launch_args: Option<(String, Value)>,
     // Panel.
     area: Rect,
     font: FontMetrics,
@@ -243,6 +316,12 @@ impl Debugger {
             exit_code: None,
             attach_pid: None,
             run_only: false,
+            client_id: 0,
+            next_id: 1,
+            parent: None,
+            server: None,
+            script: None,
+            launch_args: None,
             area: Rect::default(),
             font,
             family,
@@ -268,6 +347,7 @@ impl Debugger {
                 Some(c) => format!("not running (last exit code {c})"),
                 None => "not running".into(),
             },
+            Phase::Building if self.script.is_some() => "starting the debugger …".into(),
             Phase::Building => "building …".into(),
             Phase::Starting => "starting …".into(),
             Phase::Running => "running".into(),
@@ -329,25 +409,125 @@ impl Debugger {
             let list: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
             format!("netcoredbg not found (searched: {})", list.join(", "))
         })?;
+        let id = self.new_id();
+        let client = Client::spawn(&exe, &["--interpreter=vscode"], cwd, self.sink(id))
+            .map_err(|e| format!("netcoredbg does not start: {e}"))?;
+        self.use_client(id, client);
+        Ok(())
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// The callback that hands a connection's messages to the UI thread.
+    fn sink(&self, id: u64) -> impl Fn(Incoming) + Send + Clone + 'static {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
-        let client = Client::spawn(&exe, &["--interpreter=vscode"], cwd, move |m| {
-            let _ = tx.send(Msg::Dap(m));
+        move |m| {
+            let _ = tx.send(Msg::Dap(id, m));
             if let Some(w) = &wake {
                 w();
             }
-        })
-        .map_err(|e| format!("netcoredbg does not start: {e}"))?;
+        }
+    }
+
+    /// Makes `client` the connection requests go to and introduces Wyven to it.
+    fn use_client(&mut self, id: u64, client: Client) {
         self.client = Some(client);
+        self.client_id = id;
         self.configured = false;
+        self.pending.clear();
+        let adapter = self.script.map_or("coreclr", ScriptKind::adapter_id);
         self.request(
             "initialize",
             json!({
-                "clientID": "wyven", "clientName": "Wyven", "adapterID": "coreclr",
+                "clientID": "wyven", "clientName": "Wyven", "adapterID": adapter,
                 "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path",
+                "supportsRunInTerminalRequest": true, "supportsStartDebuggingRequest": true,
+                "supportsVariableType": true,
             }),
             Pending::Ignore,
         );
-        Ok(())
+    }
+
+    /// F5 on a Python or JavaScript file: starts its adapter (on another thread) and the file
+    /// under it.
+    pub fn start_script(&mut self, kind: ScriptKind, file: PathBuf, breakpoints: Breakpoints) {
+        if self.active() {
+            return;
+        }
+        self.script = Some(kind);
+        self.run_only = false;
+        self.breakpoints = breakpoints;
+        self.phase = Phase::Building;
+        self.exit_code = None;
+        let id = self.new_id();
+        let sink = self.sink(id);
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let result = match kind {
+                ScriptKind::Python => da::python_adapter(&dir).and_then(|(python, env)| {
+                    let client = Client::spawn_with_env(&python, &["-m", "debugpy.adapter"], &dir, &env, sink)
+                        .map_err(|e| format!("debugpy does not start: {e}"))?;
+                    Ok(Prepared { id, client, server: None, launch: da::python_launch(&file, &python) })
+                }),
+                ScriptKind::Node => da::start_js_debug().and_then(|(mut child, addr)| match da::connect_when_ready(&addr, sink) {
+                    Ok(client) => Ok(Prepared { id, client, server: Some((child, addr)), launch: da::node_launch(&file) }),
+                    Err(e) => {
+                        let _ = child.kill();
+                        Err(e)
+                    }
+                }),
+                ScriptKind::Rust | ScriptKind::Native => (|| {
+                    let lldb = da::codelldb_exe().ok_or("The Rust/C/C++ debugger (CodeLLDB) is not installed: Alt → d → i installs it")?;
+                    let (exe, cwd, language) = if kind == ScriptKind::Rust {
+                        let (exe, root) = da::build_rust(&file)?;
+                        (exe, root, "rust")
+                    } else {
+                        (da::build_native(&file)?, dir.clone(), if file.extension().is_some_and(|e| e == "c") { "c" } else { "cpp" })
+                    };
+                    let client = Client::spawn_with_env(&lldb, &[], &cwd, &[], sink).map_err(|e| format!("CodeLLDB does not start: {e}"))?;
+                    Ok(Prepared { id, client, server: None, launch: da::lldb_launch(&exe, &cwd, language) })
+                })(),
+                ScriptKind::Go => da::start_dlv(&dir).and_then(|(mut child, addr)| match da::connect_when_ready(&addr, sink) {
+                    // Kept to be stopped at the end; no address: Delve starts no child sessions.
+                    Ok(client) => Ok(Prepared { id, client, server: Some((child, String::new())), launch: da::go_launch(&file) }),
+                    Err(e) => {
+                        let _ = child.kill();
+                        Err(e)
+                    }
+                }),
+            };
+            let _ = tx.send(Msg::Prepared(result));
+            if let Some(w) = wake {
+                w();
+            }
+        });
+    }
+
+    /// Alt → d → i for JavaScript, Rust, C/C++ and Go: downloads js-debug or CodeLLDB, or
+    /// installs Delve, in the background.
+    pub fn install(&mut self, kind: ScriptKind) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let name = kind.adapter_name();
+            let result = match kind {
+                ScriptKind::Node => da::install_js_debug(),
+                ScriptKind::Rust | ScriptKind::Native => da::install_codelldb(),
+                ScriptKind::Go => da::install_delve(),
+                ScriptKind::Python => Err("use pip install debugpy".into()),
+            };
+            let msg = match result {
+                Ok(v) => format!("{name} {v} installed: F5 debugs {} files", kind.label()),
+                Err(e) => format!("{name} could not be installed: {e}"),
+            };
+            let _ = tx.send(Msg::Installed(msg));
+            if let Some(w) = wake {
+                w();
+            }
+        });
     }
 
     fn request(&mut self, command: &str, args: Value, pending: Pending) {
@@ -361,6 +541,9 @@ impl Debugger {
     pub fn stop(&mut self) {
         if self.client.is_some() {
             self.request("disconnect", json!({ "terminateDebuggee": true }), Pending::Ignore);
+        }
+        if let Some((_, p)) = &self.parent {
+            p.request("disconnect", json!({ "terminateDebuggee": true }));
         }
         self.end();
     }
@@ -378,6 +561,18 @@ impl Debugger {
         {
             let _ = child.kill();
         }
+        if let Some((_, mut parent)) = self.parent.take() {
+            parent.kill();
+        }
+        if let Some((mut server, _)) = self.server.take() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = server.kill();
+            });
+        }
+        self.script = None;
+        self.launch_args = None;
+        self.client_id = 0;
         self.phase = Phase::Idle;
         self.pending.clear();
         self.frames.clear();
@@ -402,20 +597,20 @@ impl Debugger {
         }
     }
 
-    /// Breakpoints of one file changed (F9, click, edits).
-    pub fn set_breakpoints(&mut self, path: &Path, lines: &[usize]) {
-        if lines.is_empty() {
+    /// Breakpoints of one file changed (F9, click, edits, conditions).
+    pub fn set_breakpoints(&mut self, path: &Path, bps: &[Bp]) {
+        if bps.is_empty() {
             self.breakpoints.remove(path);
         } else {
-            self.breakpoints.insert(path.to_path_buf(), lines.to_vec());
+            self.breakpoints.insert(path.to_path_buf(), bps.to_vec());
         }
         if self.configured {
-            self.send_breakpoints(path, lines);
+            self.send_breakpoints(path, bps);
         }
     }
 
-    fn send_breakpoints(&mut self, path: &Path, lines: &[usize]) {
-        let bps: Vec<Value> = lines.iter().map(|l| json!({ "line": l + 1 })).collect();
+    fn send_breakpoints(&mut self, path: &Path, bps: &[Bp]) {
+        let bps: Vec<Value> = bps.iter().map(Bp::to_dap).collect();
         self.request(
             "setBreakpoints",
             json!({ "source": { "path": windows_path(path) }, "breakpoints": bps }),
@@ -488,7 +683,24 @@ impl Debugger {
                         }
                     }
                 }
-                Msg::Dap(incoming) => self.handle(incoming, &mut out),
+                Msg::Prepared(Err(e)) => {
+                    self.end();
+                    out.push(DebugAction::Message(e));
+                    out.push(DebugAction::Ended);
+                }
+                Msg::Prepared(Ok(p)) => {
+                    if self.phase != Phase::Building {
+                        continue; // stopped meanwhile; dropping the client ends the adapter
+                    }
+                    self.server = p.server;
+                    self.launch_args = Some(("launch".into(), p.launch));
+                    self.use_client(p.id, p.client);
+                    self.phase = Phase::Starting;
+                }
+                Msg::Installed(msg) => out.push(DebugAction::Message(msg)),
+                Msg::Dap(id, incoming) if id == self.client_id => self.handle(incoming, &mut out),
+                Msg::Dap(id, incoming) if self.parent.as_ref().is_some_and(|p| p.0 == id) => self.handle_parent(incoming, &mut out),
+                Msg::Dap(..) => {} // an old connection
             }
         }
         out
@@ -506,12 +718,15 @@ impl Debugger {
             Incoming::Response { request_seq, command, result } => {
                 let pending = self.pending.remove(&request_seq).unwrap_or(Pending::Ignore);
                 match (command.as_str(), result) {
-                    ("initialize", Ok(_)) => {
-                        let pid = self.attach_pid.unwrap_or(0);
-                        self.request("attach", json!({ "processId": pid }), Pending::Ignore);
-                    }
-                    ("attach", Err(e)) => {
-                        out.push(DebugAction::Message(format!("Attach failed: {e}")));
+                    ("initialize", Ok(_)) => match self.launch_args.take() {
+                        Some((command, args)) => self.request(&command, args, Pending::Ignore),
+                        None => {
+                            let pid = self.attach_pid.unwrap_or(0);
+                            self.request("attach", json!({ "processId": pid }), Pending::Ignore);
+                        }
+                    },
+                    ("attach" | "launch", Err(e)) => {
+                        out.push(DebugAction::Message(format!("{} failed: {e}", if command == "launch" { "Start" } else { "Attach" })));
                         self.end();
                         out.push(DebugAction::Ended);
                     }
@@ -522,23 +737,23 @@ impl Debugger {
                                 w.value = format!("⚠ {e}");
                             }
                         }
-                        Pending::Hover { .. } | Pending::Ignore => log::debug!("dap {command} failed: {e}"),
+                        // Answers for a stop that is already over (the program went on) fail: no news.
+                        Pending::Hover { .. } | Pending::Ignore | Pending::Scopes | Pending::Variables { .. } => {
+                            log::debug!("dap {command} failed: {e}")
+                        }
                         _ => out.push(DebugAction::Message(format!("Debugger: {command} failed: {e}"))),
                     },
                 }
             }
             Incoming::Event { event, body } => match event.as_str() {
                 "initialized" => {
-                    let all: Vec<(PathBuf, Vec<usize>)> =
+                    let all: Vec<(PathBuf, Vec<Bp>)> =
                         self.breakpoints.iter().map(|(p, l)| (p.clone(), l.clone())).collect();
                     for (path, lines) in all {
                         self.send_breakpoints(&path, &lines);
                     }
-                    self.request(
-                        "setExceptionBreakpoints",
-                        json!({ "filters": ["user-unhandled"] }),
-                        Pending::Ignore,
-                    );
+                    let filters = self.script.map_or_else(|| json!(["user-unhandled"]), ScriptKind::exception_filters);
+                    self.request("setExceptionBreakpoints", json!({ "filters": filters }), Pending::Ignore);
                     self.request("configurationDone", json!({}), Pending::Ignore);
                     self.configured = true;
                     self.phase = Phase::Running;
@@ -570,20 +785,17 @@ impl Debugger {
                     out.push(DebugAction::Ended);
                 }
                 "output" => {
-                    // The program writes to its own window; only the adapter's notes come here.
-                    if body["category"] == "console"
+                    // Logpoints, the adapter's notes and (Delve) the program's own output.
+                    if body["category"] != "telemetry"
                         && let Some(text) = body["output"].as_str()
+                        && !text.trim().is_empty()
                     {
-                        log::info!("netcoredbg: {}", text.trim());
+                        out.push(DebugAction::Output(text.trim_end().to_string()));
                     }
                 }
                 _ => {}
             },
-            Incoming::Request { seq, command, .. } => {
-                if let Some(c) = &self.client {
-                    c.respond(seq, &command, false, json!({}));
-                }
-            }
+            Incoming::Request { seq, command, arguments } => self.reverse_request(seq, &command, &arguments, false, out),
             Incoming::Exited => {
                 if self.active() {
                     self.end();
@@ -592,6 +804,70 @@ impl Debugger {
                     out.push(DebugAction::Ended);
                 }
             }
+        }
+    }
+
+    /// js-debug's first connection after the program got its own session: it only starts
+    /// programs and reports the end.
+    fn handle_parent(&mut self, incoming: Incoming, out: &mut Vec<DebugAction>) {
+        match incoming {
+            Incoming::Request { seq, command, arguments } => self.reverse_request(seq, &command, &arguments, true, out),
+            Incoming::Event { event, .. } if event == "terminated" => {
+                self.end();
+                out.push(DebugAction::ClearLocation);
+                out.push(DebugAction::Message("Program ended".into()));
+                out.push(DebugAction::Ended);
+            }
+            Incoming::Exited if self.active() => {
+                self.end();
+                out.push(DebugAction::ClearLocation);
+                out.push(DebugAction::Ended);
+            }
+            _ => {}
+        }
+    }
+
+    /// Requests from the adapter: `runInTerminal` starts the program in a console window,
+    /// `startDebugging` (js-debug) opens the program's own session as a second connection.
+    fn reverse_request(&mut self, seq: i64, command: &str, args: &Value, from_parent: bool, out: &mut Vec<DebugAction>) {
+        let reply = |this: &Self, ok: bool, body: Value| {
+            let client = if from_parent { this.parent.as_ref().map(|p| &p.1) } else { this.client.as_ref() };
+            if let Some(c) = client {
+                c.respond(seq, command, ok, body);
+            }
+        };
+        match command {
+            "runInTerminal" => match da::run_in_terminal(args, self.script.is_some_and(ScriptKind::pause_at_exit)) {
+                Ok(child) => {
+                    reply(self, true, json!({ "processId": child.id() }));
+                    self.child = Some(child);
+                }
+                Err(e) => {
+                    reply(self, false, json!({ "error": { "id": 1, "format": e.clone() } }));
+                    out.push(DebugAction::Message(e));
+                }
+            },
+            "startDebugging" if !from_parent && self.parent.is_none() => {
+                let Some(addr) = self.server.as_ref().map(|s| s.1.clone()) else {
+                    reply(self, false, json!({}));
+                    return;
+                };
+                reply(self, true, json!({}));
+                let id = self.new_id();
+                match Client::connect(&addr, self.sink(id)) {
+                    Ok(child) => {
+                        let request = args["request"].as_str().unwrap_or("launch").to_string();
+                        self.launch_args = Some((request, args["configuration"].clone()));
+                        let old_id = self.client_id;
+                        if let Some(old) = self.client.take() {
+                            self.parent = Some((old_id, old));
+                        }
+                        self.use_client(id, child);
+                    }
+                    Err(e) => out.push(DebugAction::Message(format!("js-debug: {e}"))),
+                }
+            }
+            _ => reply(self, false, json!({})),
         }
     }
 
@@ -714,9 +990,9 @@ impl Debugger {
         if breakpoints.values().all(Vec::is_empty) {
             rows.push(Row::Info("F9 or a click on a line number sets one".into()));
         }
-        for (path, lines) in breakpoints {
-            for &l in lines {
-                rows.push(Row::Breakpoint(path.clone(), l));
+        for (path, bps) in breakpoints {
+            for b in bps {
+                rows.push(Row::Breakpoint(path.clone(), b.clone()));
             }
         }
         self.rows = rows;
@@ -767,7 +1043,7 @@ impl Debugger {
                 Some(DebugAction::ShowLocation(p, l)) => PanelAction::Jump(p, l),
                 _ => PanelAction::None,
             },
-            Some(Row::Breakpoint(p, l)) => PanelAction::Jump(p, l),
+            Some(Row::Breakpoint(p, b)) => PanelAction::Jump(p, b.line),
             _ => PanelAction::None,
         }
     }
@@ -797,7 +1073,7 @@ impl Debugger {
                     self.watches.remove(i);
                     PanelAction::None
                 }
-                Some(Row::Breakpoint(p, l)) => PanelAction::RemoveBreakpoint(p, l),
+                Some(Row::Breakpoint(p, b)) => PanelAction::RemoveBreakpoint(p, b.line),
                 _ => PanelAction::None,
             },
             _ => PanelAction::None,
@@ -858,9 +1134,14 @@ impl Debugger {
                     });
                     (format!("{marker}{}{place}", fr.name), if fr.path.is_some() { theme.panel_text } else { theme.panel_dim })
                 }
-                Row::Breakpoint(p, l) => {
+                Row::Breakpoint(p, b) => {
                     let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                    (format!("  ● {name}:{}", l + 1), theme.panel_text)
+                    let extra = match (&b.condition, &b.log) {
+                        (_, Some(m)) => format!("   log “{m}”"),
+                        (Some(c), None) => format!("   if {c}"),
+                        _ => String::new(),
+                    };
+                    (format!("  {} {name}:{}{extra}", b.mark(), b.line + 1), theme.panel_text)
                 }
             };
             let color = if i == self.selected && focused { theme.tab_text_active } else { color };
@@ -1109,7 +1390,7 @@ mod tests {
         let mut d = Debugger::new(&mut fs, font, "monospace".into());
         d.set_wake(|| {});
         let mut bps = Breakpoints::new();
-        bps.insert(source.clone(), vec![5]); // int b = a * 21;
+        bps.insert(source.clone(), vec![Bp::at(5)]); // int b = a * 21;
         d.start(project, bps);
         let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -1140,6 +1421,159 @@ mod tests {
         d.stop();
         assert_eq!(d.phase, Phase::Idle);
         std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Python (debugpy) and Node (js-debug) against the real adapters: stop at a breakpoint,
+    /// read a local, step, stop. `cargo test -p wyven-app -- --ignored script_sessions --nocapture`
+    #[test]
+    #[ignore = "needs debugpy and js-debug; opens console windows"]
+    fn script_sessions_stop_step_and_stop() {
+        let dir = std::env::temp_dir().join(format!("wyven-script-debug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            (ScriptKind::Python, "main.py", "a = 2\nb = a * 21\nprint(b)\n"),
+            (ScriptKind::Node, "main.js", "let a = 2;\nlet b = a * 21;\nconsole.log(b);\n"),
+        ];
+        for (kind, name, text) in cases {
+            let source = dir.join(name);
+            std::fs::write(&source, text).unwrap();
+            let mut fs = FontSystem::new();
+            let font = FontMetrics { size: 14.0, line_h: 20.0, cell_w: 8.0 };
+            let mut d = Debugger::new(&mut fs, font, "monospace".into());
+            d.set_wake(|| {});
+            let mut bps = Breakpoints::new();
+            bps.insert(source.clone(), vec![Bp::at(1)]); // b = a * 21
+            d.start_script(kind, source.clone(), bps);
+            let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while std::time::Instant::now() < until {
+                    for a in d.poll() {
+                        if let DebugAction::Message(m) = &a {
+                            eprintln!("{}: {m}", kind.label());
+                        }
+                        if want(&a) {
+                            return true;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                false
+            };
+            let started = std::time::Instant::now();
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, 1))), "{}: no stop at line 2", kind.label());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !d.vars.iter().any(|v| v.name == "a") && std::time::Instant::now() < until {
+                d.poll();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let a = d.vars.iter().find(|v| v.name == "a").map(|v| v.value.clone());
+            println!("{}: stopped after {:.1} s, a = {a:?}", kind.label(), started.elapsed().as_secs_f32());
+            assert_eq!(a.as_deref(), Some("2"));
+            d.step("next");
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, 2))), "{}: step did not reach line 3", kind.label());
+            d.stop();
+            assert_eq!(d.phase, Phase::Idle);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Python (debugpy) and Rust (CodeLLDB): a plain breakpoint, a step, a conditional
+    /// breakpoint in a loop and a logpoint. `cargo test -p wyven-app -- --ignored conditions --nocapture`
+    #[test]
+    #[ignore = "needs debugpy and CodeLLDB; opens console windows"]
+    fn sessions_with_conditions_and_logpoints() {
+        let dir = std::env::temp_dir().join(format!("wyven-bp-debug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rs").join("src")).unwrap();
+        std::fs::write(dir.join("rs").join("Cargo.toml"), "[package]
+name = \"bp\"
+version = \"0.1.0\"
+edition = \"2021\"
+").unwrap();
+        let py = "a = 2
+b = a * 21
+total = 0
+for i in range(10):
+    total += i
+print(b, total)
+";
+        let rs = "fn main() {
+    let a = 2;
+    let b = a * 21;
+    let mut total = 0;
+    for i in 0..10 {
+        total += i;
+    }
+    println!(\"{b} {total}\");
+}
+";
+        // (kind, file, text, plain breakpoint line, line after a step, loop line, print line)
+        let cases = [
+            (ScriptKind::Python, dir.join("main.py"), py, 1, 2, 4, 5),
+            (ScriptKind::Rust, dir.join("rs").join("src").join("main.rs"), rs, 2, 3, 5, 7),
+        ];
+        for (kind, source, text, plain, next, looped, print) in cases {
+            std::fs::write(&source, text).unwrap();
+            let mut fs = FontSystem::new();
+            let font = FontMetrics { size: 14.0, line_h: 20.0, cell_w: 8.0 };
+            let mut d = Debugger::new(&mut fs, font, "monospace".into());
+            d.set_wake(|| {});
+            let mut bps = Breakpoints::new();
+            bps.insert(
+                source.clone(),
+                vec![
+                    Bp::at(plain),
+                    Bp { line: looped, condition: Some("i == 5".into()), log: None },
+                    Bp { line: print, condition: None, log: Some("total is {total}".into()) },
+                ],
+            );
+            d.start_script(kind, source.clone(), bps);
+            let wait_for = |d: &mut Debugger, want: &dyn Fn(&DebugAction) -> bool| -> bool {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                while std::time::Instant::now() < until {
+                    for a in d.poll() {
+                        match &a {
+                            DebugAction::Message(m) => eprintln!("{}: {m}", kind.label()),
+                            DebugAction::Output(o) => eprintln!("{} output: {o}", kind.label()),
+                            _ => {}
+                        }
+                        if want(&a) {
+                            return true;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                false
+            };
+            let var = |d: &mut Debugger, name: &str| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !d.vars.iter().any(|v| v.name == name) && std::time::Instant::now() < until {
+                    d.poll();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                d.vars.iter().find(|v| v.name == name).map(|v| v.value.clone())
+            };
+            let started = std::time::Instant::now();
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == plain)), "{}: no stop at the breakpoint", kind.label());
+            println!("{}: stopped after {:.1} s", kind.label(), started.elapsed().as_secs_f32());
+            assert_eq!(var(&mut d, "a").as_deref(), Some("2"), "{}", kind.label());
+            d.step("next");
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == next)), "{}: step", kind.label());
+            d.continue_();
+            assert!(wait_for(&mut d, &|a| matches!(a, DebugAction::ShowLocation(_, l) if *l == looped)), "{}: no stop in the loop", kind.label());
+            d.vars.clear();
+            assert_eq!(var(&mut d, "i").as_deref(), Some("5"), "{}: the condition i == 5", kind.label());
+            d.continue_();
+            // The logpoint writes (and does not stop).
+            let logged = wait_for(&mut d, &|a| matches!(a, DebugAction::Output(o) if o.contains("total is 45")));
+            assert!(logged, "{}: no logpoint output", kind.label());
+            assert!(!matches!(d.phase, Phase::Stopped), "{}: the logpoint stopped", kind.label());
+            d.stop();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

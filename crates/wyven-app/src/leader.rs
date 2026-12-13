@@ -59,6 +59,8 @@ pub enum Action {
     ToggleStickyScroll,
     /// Only the text, fullscreen.
     ToggleZen,
+    /// Explorer and activity bar hidden until the mouse touches the left edge.
+    ToggleCompact,
     ToggleWordWrap,
     ToggleInlayHints,
     ToggleCodeLens,
@@ -66,6 +68,10 @@ pub enum Action {
     ResetLayout,
     /// The color picker for the color at the cursor (CSS, HTML, XAML).
     PickColor,
+    /// Installs the active language's server.
+    LspInstall,
+    /// Starts the active language's server again.
+    LspRestart,
     /// Saved panel layouts: switch, save the current one, delete.
     Layouts,
     /// Two editors side by side (`vertical`) or stacked.
@@ -83,6 +89,15 @@ pub enum Action {
     /// Build / test / run / clean the project.
     Task(crate::tasks::TaskKind),
     StopTask,
+    /// The Tests panel (test explorer).
+    TestExplorer,
+    RunAllTests,
+    /// The test the cursor is in (or all tests of the file).
+    RunTestAtCursor,
+    RunFailedTests,
+    /// Opens the open web page in the browser, reloading on save.
+    LivePreview,
+    StopPreview,
     ShowProblems,
     ShowOutput,
 }
@@ -96,6 +111,17 @@ pub enum GitCmd {
     NewBranch,
     Diff,
     Blame,
+    /// Merges another branch into the current one.
+    Merge,
+    /// Aborts a merge, rebase … in progress (asks by a second press).
+    Abort,
+    NextConflict,
+    PrevConflict,
+    AcceptCurrent,
+    AcceptIncoming,
+    AcceptBoth,
+    AcceptAllCurrent,
+    AcceptAllIncoming,
 }
 
 pub struct Item {
@@ -160,6 +186,13 @@ const GIT: &[Item] = &[
     item('n', "new branch", Git(GitCmd::NewBranch)),
     item('d', "diff current file", Git(GitCmd::Diff)),
     item('l', "line blame", Git(GitCmd::Blame)),
+    item('m', "merge a branch into this one", Git(GitCmd::Merge)),
+    item('k', "next conflict", Git(GitCmd::NextConflict)),
+    item('p', "previous conflict", Git(GitCmd::PrevConflict)),
+    item('1', "conflict: accept current", Git(GitCmd::AcceptCurrent)),
+    item('2', "conflict: accept incoming", Git(GitCmd::AcceptIncoming)),
+    item('3', "conflict: accept both", Git(GitCmd::AcceptBoth)),
+    item('x', "abort merge / rebase", Git(GitCmd::Abort)),
 ];
 
 const DEBUG: &[Item] = &[
@@ -169,6 +202,9 @@ const DEBUG: &[Item] = &[
     item('b', "toggle breakpoint (F9)", Run(Command::Debug(DebugCmd::ToggleBreakpoint))),
     item('w', "add watch", Run(Command::Debug(DebugCmd::AddWatch))),
     item('a', "attach to process", Run(Command::Debug(DebugCmd::Attach))),
+    item('c', "conditional breakpoint …", Run(Command::Debug(DebugCmd::ConditionalBreakpoint))),
+    item('l', "logpoint …", Run(Command::Debug(DebugCmd::Logpoint))),
+    item('i', "install debugger (Python, JS, Rust, C/C++, Go)", Run(Command::Debug(DebugCmd::InstallAdapter))),
 ];
 
 const JUMP: &[Item] = &[
@@ -185,8 +221,15 @@ const CODE: &[Item] = &[
     item('f', "format", Run(Command::Format)),
     item('a', "quick actions", Run(Command::QuickActions)),
     item('o', "organize usings / imports", Run(Command::OrganizeUsings)),
+    item('x', "refactor … (Ctrl+Shift+R)", Run(Command::Refactor)),
+    item('m', "extract function / method", Run(Command::ExtractFunction)),
+    item('v', "extract variable / constant", Run(Command::ExtractVariable)),
+    item('u', "source action …", Run(Command::SourceAction)),
+    item('l', "fix all (auto-fixable problems)", Run(Command::FixAll)),
     item('e', "next error", Run(Command::NextProblem)),
     item('k', "pick color at cursor", PickColor),
+    item('i', "install language server", LspInstall),
+    item('s', "restart language server", LspRestart),
 ];
 
 const WINDOW: &[Item] = &[
@@ -205,6 +248,7 @@ const VIEW: &[Item] = &[
     item('l', "code lens on/off", ToggleCodeLens),
     item('w', "word wrap on/off", ToggleWordWrap),
     item('z', "zen mode", ToggleZen),
+    item('k', "compact mode (side bar floats in)", ToggleCompact),
     item('t', "toggle light/dark theme", ToggleTheme),
     item('c', "color theme …", ChooseTheme),
     item('f', "fold / unfold at cursor", Run(Command::Fold(FoldCmd::Toggle))),
@@ -219,6 +263,11 @@ const RUN: &[Item] = &[
     item('r', "run in a terminal", Task(crate::tasks::TaskKind::Run)),
     item('c', "clean", Task(crate::tasks::TaskKind::Clean)),
     item('x', "stop the running task", StopTask),
+    item('l', "live preview of the web page", LivePreview),
+    item('e', "test explorer", TestExplorer),
+    item('a', "run all tests", RunAllTests),
+    item('n', "run the test at the cursor", RunTestAtCursor),
+    item('f', "run failed tests again", RunFailedTests),
     item('p', "problems", ShowProblems),
     item('o', "task output", ShowOutput),
 ];

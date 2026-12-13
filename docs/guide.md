@@ -60,7 +60,7 @@ learn the keys by heart. The letters follow the English command names:
 | `Alt g …` | **g**it: `g` panel, `c` commit all, `s` sync, `b` branch, `n` new branch, `d` diff, `l` blame |
 | `Alt d …` | **d**ebug: `d` panel, `r` run, `s` stop, `b` breakpoint, `w` watch, `a` attach |
 | `Alt j …` | **j**ump: `d` definition, `r` references, `s` symbol, `l` line |
-| `Alt c …` | **c**ode: `r` rename, `f` format, `a` quick actions, `e` next error |
+| `Alt c …` | **c**ode: `r` rename, `f` format, `a` quick actions, `x` refactor, `m`/`v` extract function/variable, `l` fix all, `e` next error |
 | `Alt f …` | **f**ile: `n` new, `o` open, `s` save as, `c` close all |
 | `Alt p …` | **p**roject: `o` open folder, `r` recent, `a` add folder, `f` open workspace file, `w` save workspace |
 | `Alt v …` | **v**iew: `m` minimap, `s` sticky scroll, `i` inlay hints, `l` CodeLens, `c` color theme, `t` light/dark, fold commands |
@@ -147,7 +147,46 @@ file). Added folders are remembered with the main folder; `Alt p w` saves them a
 
 ## Languages
 
-Syntax highlighting: C#, JavaScript, TypeScript/TSX, HTML, CSS, JSON, Markdown, TOML, Rust.
+Syntax highlighting: C#, JavaScript/JSX, TypeScript/TSX (React), HTML, CSS, JSON, Markdown, TOML,
+Rust, Python, Java, C, C++, Go, PHP, Shell and YAML, with the outline (go to symbol), folding and
+built-in snippets (`rfc`, `useState`, `def`, `main`, `sout`, `iferr` …). In Python and YAML,
+`Enter` after a `:` indents.
+
+Emmet in HTML, PHP, Vue/Svelte, JSX/TSX and CSS/SCSS/Less: write an abbreviation and press `Tab`.
+`ul>li.item$*3`, `div#app.card>h1{Title}+p`, `a[href=#]`, `(header>nav)+main`, `.box`, `!` (an
+HTML document), `lorem20`, `input:email`; in JSX `class` becomes `className`. In JavaScript files
+it only expands where an element can stand (after `return (`, `=>`, `&&`, a tag, or at the start
+of a line). CSS: `m10-20` → `margin: 10px 20px;`, `w100p`, `fz1.5r`, `df`, `jcc`, `c#333`.
+`Tab` then visits the empty places.
+
+Live preview: `▶` on an HTML file (or `Alt r l`) opens it through a small server on 127.0.0.1
+that serves the project folder; every save of the page or a file it loads (CSS, JS, images)
+reloads the browser. `Alt r x` or "Live Preview: Stop" ends it.
+
+Language servers beyond C# and the web: Pyright or pylsp (Python), rust-analyzer, clangd (C/C++),
+gopls (Go), Eclipse JDT LS (Java, also the copy in VS Code's Red Hat Java extension), Intelephense
+(PHP), bash-language-server (errors need shellcheck) and yaml-language-server. Wyven finds them on
+`PATH` and where installers put them (`~/.cargo/bin`, `~/go/bin`, LLVM, VS Code's clangd, Visual
+Studio's clangd). A missing one is reported once when you open a file; `Alt c i` installs it in a
+terminal (npm servers into `%APPDATA%\Wyven\servers`, `rustup`, `go install`, `winget` for
+LLVM) and it starts by itself when it is there. `Alt c s` restarts the server of the open file.
+**Formatting and linters.** `Ctrl+K Ctrl+D` formats with Prettier (when the project has it in
+`node_modules` or a Prettier config), Ruff or Black for Python, else with the language server.
+`format_on_save = true` (settings page: *Format on save*) formats on `Ctrl+S`. Ruff (Python) and
+ESLint (JavaScript/TypeScript projects that have it) check each file when it opens and on every
+save, with the text as it is in the editor; their findings show like the language server's
+errors (`lint = false` switches them off).
+
+Your own server for any language, or switching one off, goes into `settings.toml`:
+
+```toml
+[lsp.toml]
+command = "taplo"
+args = ["lsp", "stdio"]
+
+[lsp.php]
+enabled = false
+```
 Language servers add errors, completion, hover info, go to definition, references, rename,
 formatting, inlay hints and CodeLens:
 
@@ -156,11 +195,32 @@ formatting, inlay hints and CodeLens:
   `npm install typescript vscode-langservers-extracted` (needs Node.js).
 - **Markdown**: live preview next to the file (`Alt m`).
 
+**Refactoring.** Where the language server offers something for the line the cursor rests on,
+a 💡 appears at the left of the gutter: click it (or `Ctrl+.`) for quick fixes and refactorings.
+`Ctrl+Shift+R` (`Alt c x`) lists only refactorings for the cursor or selection, `Alt c u` source
+actions. Select code and press `Alt c m` to extract it into a function or method, `Alt c v` into
+a variable or constant; `Alt c l` fixes everything the server can fix by itself (`source.fixAll`,
+for example ESLint or Ruff), `Alt c o` organizes imports (Pyright included). `F2` renames: when the
+change reaches other files, or with `Shift+Enter` in the name field, the places are listed first
+(Enter applies all, Esc cancels). Changed files open as unsaved tabs, so `Ctrl+Z` undoes it.
+What is offered depends on the server: rust-analyzer, Roslyn and Pyright offer many refactorings;
+the TypeScript 7 server so far mainly quick fixes, rename and organize imports.
+
 ## Git
 
 Change bars in the gutter, the Git panel (`Alt g g`) with commit message and changed files,
 side-by-side diffs (`Alt g d`, `F8` jumps between changes), sync, branches and blame. Everything
 runs in the background with the `git` you have installed.
+
+**Merge conflicts.** `Alt g m` merges another branch into the current one. Where git stops at a
+conflict, each block (`<<<<<<<` … `=======` … `>>>>>>>`) is tinted, current side green, incoming
+side in the accent color, and a row above it offers *Accept Current | Accept Incoming | Accept
+Both*: a click resolves the block. From the keyboard `Alt g k` / `Alt g p` jump to the next or
+previous conflict and `Alt g 1`, `2`, `3` accept current, incoming or both at the cursor; the
+palette also has "Accept All Current / Incoming" for the whole file. Undo brings a block back. The
+Git panel shows the merge (or rebase, cherry-pick, revert) in progress and lists conflicted files
+first; Enter opens them. Committing is refused while markers remain; with an empty message the
+merge is committed with git's own message, a rebase continues. `Alt g x` (twice) aborts.
 
 ## Layouts, colors, brackets
 
@@ -170,6 +230,33 @@ name, `Del` deletes one. In CSS, HTML and XAML a small square shows each color (
 levels have thin guides (settings "Bracket pair colors", "Indent guides", "Color preview").
 
 ## Start page, dropping files, closing
+
+**Open files come back.** Each project remembers its open files with cursor, scroll position
+and split; opening the project again brings them back (files without a name are not kept).
+Only the editor half with the keyboard focus shows a caret, so you always see where typing goes.
+Errors that must not be missed (a file that cannot be saved, opened or deleted) show as a card
+above the status bar for a few seconds; a click closes it. The minimap only shows where the code
+keeps about 90 columns next to it, and in a split only in the focused half.
+
+A single click on a file in the explorer opens it as a **preview tab** (name in italics): the
+next single click replaces it. Typing in it or a double click keeps it open. The status bar
+always shows the two keys that reach everything, **Search Ctrl+Q** and **Commands Alt**; both
+can be clicked. The settings page has a row of categories under its search field that jump to
+their group.
+
+**Compact mode** (Alt → v → k, or `compact` in the settings) hides the activity bar and the
+panels docked left. Touch the left window edge with the mouse (a 24 px zone) and they float in
+over the code without moving it; they go again when the mouse leaves them. A panel there that
+gets the focus from the keyboard floats in too.
+
+The interface (tabs, explorer, panel headers, menus, status bar) uses **Segoe UI**; code,
+terminal and input fields keep the code font. `[ui] font_family` picks another interface font
+(empty = the code font). On a touchpad the editor scrolls by pixels, not whole lines.
+
+Short **animations** (about 100 ms): popups glide into place, the compact side bar slides in,
+the mouse wheel scrolls smoothly (a notch still ends exactly three lines further) and an error
+card rises from the status bar. A key press stops wheel scrolling still underway, so typing
+never waits. `[ui] animations = false` turns them off.
 
 Without an open file Wyven shows a start page: new file, open file or folder, settings, shortcuts,
 recent projects and tips; typing starts a new file. Drop files from Windows onto the window to open
@@ -189,10 +276,31 @@ servers and from the last build, grouped by file; a click or `Enter` jumps there
 count shows on its icon in the activity bar. `Tab` switches to the output of the last task.
 
 `Ctrl+Shift+B` (or `Alt r b`) builds the project in the background after saving all files: Wyven
-finds `dotnet` (.sln/.csproj), `cargo` (Cargo.toml) or `npm` (package.json). `Alt r t` tests,
-`Alt r c` cleans, `Alt r x` stops, `Alt r r` (or ▶ at the right end of the tab bar) runs the program
-in a new terminal. Errors open the
-Problems panel.
+finds `dotnet` (.sln/.csproj), `cargo` (Cargo.toml), `npm`/`pnpm`/`yarn`/`bun` (package.json,
+only the scripts it has), `go` (go.mod), Maven (pom.xml), Gradle (build.gradle) or Python
+(pyproject.toml, requirements.txt: tests with `pytest`). `Alt r t` tests, `Alt r c` cleans,
+`Alt r x` stops, `Alt r r` (or ▶ at the right end of the tab bar) runs in a new terminal. Errors
+open the Problems panel.
+
+The **Tests** panel (`Alt r e`, the checklist icon) is a test explorer: every test of the project,
+grouped by file, with its last result (✓ passed, ✗ failed with the first line of the reason,
+– skipped). Wyven finds the tests by reading the files, without a build: Rust `#[test]`, pytest
+`test_*` (also in `Test*` classes), Jest and Vitest `test()`/`it()` inside `describe()`, Go
+`TestXxx(t *testing.T)` and C# `[Fact]`, `[Theory]`, `[Test]`, `[TestMethod]`. It runs them with the
+project's own runner (`cargo test`, `pytest`, Jest/Vitest from `node_modules`, `go test`,
+`dotnet test`) and reads each result from its output.
+
+In the panel `r` (or a click on a test's icon) runs the selected test or file, `a` all tests, `f`
+the failed ones again, `Enter` opens the test, `Esc` stops a run. Anywhere: `Alt r n` runs the test
+the cursor is in (outside a test, all tests of the file), `Alt r a` all, `Alt r f` the failed ones.
+The runner's full output and every failure in full are in the Problems panel's output (`Alt r o`).
+Saving a file updates its tests.
+
+What ▶ runs: a Python, PHP, shell or PowerShell file runs on its own (Python with the project's
+`.venv` if there is one); an HTML page opens in the browser (in a Node project the dev server runs
+instead: `npm run dev`, else `start`); otherwise the project; without one the open file if it can
+run alone (`node`, `go run`, `java File.java`, C/C++ compiled with gcc/g++ and then started). When
+there is nothing to run, ▶ is hidden; its tooltip says what it will do.
 
 **Git changes:** click a change bar left of the text to see the lines of the last commit in a card
 below; "Revert" puts them back.
@@ -211,12 +319,32 @@ at the right edge switches between them; its × (or a middle click) ends one. Th
 has "Terminal: New / Close / Next / Previous Terminal". `˅` next to `+` picks a shell (PowerShell,
 Command Prompt, Git Bash, WSL); right-click a terminal in the list to rename, color or kill it.
 
-## Debugging (.NET)
+## Debugging (.NET, Python, JavaScript)
 
 `F5` builds and starts the project with netcoredbg (downloaded once into `%APPDATA%\Wyven`),
 `F9` toggles breakpoints, `F10` / `F11` / `Shift+F11` step, `Shift+F5` stops, `Ctrl+F5` runs
 without the debugger. The Debug panel shows variables, watches and the call stack; `Alt d a`
 attaches to a running process (for example Godot).
+
+In a `.py` or `.js` file, `F5` debugs that file instead: Python with debugpy (installed with
+pip, or the copy in VS Code's Python Debugger extension), JavaScript with js-debug, VS Code's own
+JavaScript debugger. The program runs in a console window of its own, so it can read input.
+`Alt d i` installs the missing one: `pip install debugpy` in a terminal, or js-debug downloaded
+from GitHub into `%APPDATA%\Wyven\js-debug`.
+
+**Rust, C/C++ and Go.** In a `.rs` file `F5` builds the Cargo project (`cargo build`) and debugs
+the program the file belongs to with CodeLLDB; a single `.c`/`.cpp` file is compiled with clang or
+gcc (`-g -O0`) first. `Alt d i` downloads CodeLLDB (MIT) from GitHub into
+`%APPDATA%\Wyven\codelldb` (or Wyven uses the one of VS Code's CodeLLDB extension). Rust stops on a
+panic. In a `.go` file `F5` debugs its package with Delve (`dlv dap`); `Alt d i` runs
+`go install github.com/go-delve/delve/cmd/dlv@latest`. The Go support is not tested yet.
+
+**Conditional breakpoints and logpoints.** `Alt d c` asks for a condition for the breakpoint on
+the cursor's line (`i == 5`): it only stops when the condition holds (◉ in the gutter). `Alt d l`
+makes a logpoint (◆): it does not stop but writes its message to Problems → Output, with
+expressions in braces filled in (`total is {total}`). An empty text turns either back into a plain
+breakpoint. The debug panel lists them with their condition or message. Messages from the debugger
+(and the output of Go programs) also go to Problems → Output.
 
 ## AI suggestions
 
@@ -259,5 +387,5 @@ files, network or programs. See [plugins.md](plugins.md) for writing your own.
 ## Files Wyven keeps
 
 Everything lives in `%APPDATA%\Wyven`: `settings.toml`, `layout.json` (panels),
-`workspaces.json` (added folders), `recent-projects.txt`, `themes\`, `plugins\`, `servers\`
+`workspaces.json` (added folders), `sessions.json` (open files per project), `recent-projects.txt`, `themes\`, `plugins\`, `servers\`
 (web language servers), `netcoredbg\`, and `crash.log` if Wyven ever crashes.

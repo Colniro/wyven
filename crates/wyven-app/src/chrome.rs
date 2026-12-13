@@ -23,6 +23,7 @@ pub const ICON_COLLAPSE: char = '\u{E92C}';
 pub const ICON_CLOSE: char = '\u{E711}';
 pub const ICON_ADD: char = '\u{E710}';
 pub const ICON_PROBLEMS: char = '\u{E7BA}';
+pub const ICON_TESTS: char = '\u{E9D5}';
 pub const ICON_OUTPUT: char = '\u{E8A5}';
 pub const ICON_CHEVRON_DOWN: char = '\u{E70D}';
 pub const ICON_PLAY: char = '\u{E768}';
@@ -46,6 +47,7 @@ pub fn panel_icon(p: Panel) -> char {
         Panel::Debug => ICON_DEBUG,
         Panel::Terminal => ICON_TERMINAL,
         Panel::Problems => ICON_PROBLEMS,
+        Panel::Tests => ICON_TESTS,
     }
 }
 
@@ -58,6 +60,7 @@ pub fn panel_color(p: Panel, dark: bool) -> Rgba {
         Panel::Debug => (Rgba::rgb(0x5C, 0xD6, 0x8E), Rgba::rgb(0x1E, 0x9A, 0x55)),
         Panel::Terminal => (Rgba::rgb(0xB9, 0x92, 0xF7), Rgba::rgb(0x7A, 0x4C, 0xD1)),
         Panel::Problems => (Rgba::rgb(0xE8, 0xC5, 0x47), Rgba::rgb(0xA8, 0x84, 0x00)),
+        Panel::Tests => (Rgba::rgb(0x4E, 0xC9, 0xB0), Rgba::rgb(0x16, 0x8A, 0x75)),
     };
     if dark { d } else { l }
 }
@@ -123,22 +126,6 @@ pub fn file_badge(name: &str, dark: bool) -> (&'static str, Rgba) {
     }
 }
 
-/// An icon for a file in the explorer (Segoe Fluent Icons) and its color.
-pub fn file_icon(name: &str, dark: bool) -> (char, Rgba) {
-    let (_, color) = file_badge(name, dark);
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let icon = match ext.as_str() {
-        "cs" | "csx" | "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "py" | "html" | "htm" | "css"
-        | "scss" | "less" | "xaml" | "axaml" | "ps1" | "psm1" | "sh" | "bat" | "cmd" => '\u{E943}', // code
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" => '\u{EB9F}', // picture
-        "json" | "jsonc" | "toml" | "csproj" | "sln" | "slnx" | "props" | "targets" | "config" | "xml" | "lock" | "yml" | "yaml" => '\u{E713}', // settings
-        "gitignore" | "gitattributes" => ICON_GIT,
-        "md" | "markdown" | "txt" | "log" => '\u{E8A5}', // document
-        _ => '\u{E7C3}', // page
-    };
-    (icon, color)
-}
-
 pub const ICON_FOLDER: char = '\u{E8B7}';
 pub const ICON_FOLDER_OPEN: char = '\u{E838}';
 
@@ -166,6 +153,7 @@ impl ActItem {
             ActItem::Panel(Panel::Git) => "Git (Alt → g → g)",
             ActItem::Panel(Panel::Debug) => "Run and Debug (Alt → d → d)",
             ActItem::Panel(Panel::Problems) => "Problems (Alt → r → p, build: Ctrl+Shift+B)",
+            ActItem::Panel(Panel::Tests) => "Tests (Alt → r → e)",
             ActItem::Panel(Panel::Terminal) => "Terminal (Alt → t)",
             ActItem::Settings => "Settings (Alt → ,)",
         }
@@ -311,17 +299,24 @@ impl ActivityBar {
                 ActItem::Settings => (false, theme.panel_text),
             };
             let pad = (6.0 * scale).round();
-            if self.hover == Some(*item) || on {
-                let a = if on { 0x26 } else { 0x16 };
-                let c = if on { color.with_alpha(a) } else { theme.panel_text.with_alpha(a) };
-                cards.push(RoundRect::new(r.x + pad, r.y + pad * 0.5, r.w - 2.0 * pad, r.h - pad, c, (6.0 * scale).round()));
+            let is_focused = matches!(item, ActItem::Panel(p) if focused == Some(*p));
+            // Quiet: only hovering shades a tile; open panels get a slim pill at the left edge,
+            // and only the focused panel shows its color.
+            if self.hover == Some(*item) {
+                cards.push(RoundRect::new(r.x + pad, r.y + pad * 0.5, r.w - 2.0 * pad, r.h - pad, theme.panel_text.with_alpha(0x14), (6.0 * scale).round()));
             }
             if on {
-                // A pill at the left edge marks the open panels; brighter for the focused one.
-                let h = (r.h * if focused == Some(match item { ActItem::Panel(p) => *p, _ => Panel::Explorer }) { 0.5 } else { 0.32 }).round();
-                cards.push(RoundRect::new(r.x + 1.0, r.y + (r.h - h) / 2.0, (3.0 * scale).round(), h, color, 2.0 * scale));
+                let h = (r.h * if is_focused { 0.5 } else { 0.32 }).round();
+                let pill = if is_focused { color } else { theme.panel_text.with_alpha(0x90) };
+                cards.push(RoundRect::new(r.x + 1.0, r.y + (r.h - h) / 2.0, (3.0 * scale).round(), h, pill, 2.0 * scale));
             }
-            let glyph_color = if on || self.hover == Some(*item) { color } else { theme.panel_dim };
+            let glyph_color = if is_focused {
+                color
+            } else if on || self.hover == Some(*item) {
+                theme.panel_text
+            } else {
+                theme.panel_dim
+            };
             let w = buf.layout_runs().next().map_or(size, |run| run.line_w);
             text.push(TextBlock {
                 buffer: buf,

@@ -79,6 +79,11 @@ pub const ITEMS: &[Item] = &[
     item("Editor", E, "word_wrap", "Word wrap", "Long lines continue in the next row, indented (Alt → v → w).", Kind::Toggle),
     item("Editor", E, "inlay_hints", "Inlay hints", "Gray parameter names and types in the code (Alt → v → i).", Kind::Toggle),
     item("Editor", E, "code_lens", "CodeLens", "\"3 references\" above classes and methods; a click lists them (Alt → v → l).", Kind::Toggle),
+    item("Editor", E, "format_on_save", "Format on save", "Ctrl+S formats first: Prettier, Ruff/Black or the language server.", Kind::Toggle),
+    item("Editor", E, "lint", "Linters", "Ruff (Python) and ESLint (JS/TS projects) check files on open and save.", Kind::Toggle),
+    item("Interface", U, "font_family", "Interface font", "Font of tabs, explorer, menus and status bar. Code, terminal and input fields keep the code font. A change takes full effect after a restart.", Kind::Text { empty: "same as the code font" }),
+    item("Interface", U, "animations", "Animations", "Popups and the compact side bar glide in, the mouse wheel scrolls smoothly (about 100 ms). Typing is never delayed.", Kind::Toggle),
+    item("Interface", U, "compact", "Compact mode", "Hides the explorer and the activity bar; they float in over the code when the mouse touches the left edge (also Alt → v → k).", Kind::Toggle),
     item("Interface", U, "show_metrics", "Show performance", "RAM and key-to-frame time in the status bar.", Kind::Toggle),
     item("Interface", U, "font_scale", "Interface font size", "Size of panels, tabs and status bar relative to the code font.", num(0.6, 1.5, 0.05, 2)),
     item("Interface", U, "explorer_width", "Side panel width", "Width of the left and right panel areas in characters (dragging their edge overrides it).",
@@ -131,8 +136,13 @@ pub fn value_of(s: &Settings, item: &Item) -> String {
         (E, "word_wrap") => s.editor.word_wrap.to_string(),
         (E, "inlay_hints") => s.editor.inlay_hints.to_string(),
         (E, "code_lens") => s.editor.code_lens.to_string(),
+        (E, "format_on_save") => s.editor.format_on_save.to_string(),
+        (E, "lint") => s.editor.lint.to_string(),
         (U, "font_scale") => fmt(s.ui.font_scale, 2),
         (U, "show_metrics") => s.ui.show_metrics.to_string(),
+        (U, "compact") => s.ui.compact.to_string(),
+        (U, "animations") => s.ui.animations.to_string(),
+        (U, "font_family") => s.ui.font_family.clone(),
         (U, "explorer_width") => fmt(s.ui.explorer_width, 0),
         (A, "enabled") => s.ai.enabled.to_string(),
         (A, "provider") => s.ai.provider.clone(),
@@ -193,6 +203,8 @@ enum Hit {
     Step(usize, f32),
     Edit(usize),
     Dropdown(usize),
+    /// A category chip: scroll to that group.
+    Jump(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -200,6 +212,8 @@ enum Paint {
     Title,
     Text,
     Dim,
+    /// A setting's description.
+    Help,
     Accent,
     OnAccent,
     Field,
@@ -227,6 +241,8 @@ pub struct SettingsPage {
     hits: Vec<(Rect, Hit)>,
     content_h: f32,
     built_for: Option<String>,
+    /// Where each group's heading is (page y), for the category chips.
+    group_y: Vec<(&'static str, f32)>,
 }
 
 impl SettingsPage {
@@ -243,6 +259,7 @@ impl SettingsPage {
             hits: Vec::new(),
             content_h: 0.0,
             built_for: None,
+            group_y: Vec::new(),
         }
     }
 
@@ -299,6 +316,7 @@ impl SettingsPage {
         self.labels.clear();
         self.boxes.clear();
         self.hits.clear();
+        self.group_y.clear();
         let pad = self.pad();
         let lh = self.ui.line_h;
         let cw = self.ui.cell_w;
@@ -329,7 +347,35 @@ impl SettingsPage {
         };
         let (b, _, _) = self.text(fs, &shown, 1.0, false, None);
         self.labels.push(Label { buffer: b, x: x0 + cw, y: y + (fh - lh) / 2.0, paint });
-        y += fh + lh;
+        y += fh + lh * 0.6;
+
+        // The categories as chips: a click scrolls to the group.
+        if self.filter.trim().is_empty() {
+            let mut groups: Vec<&'static str> = Vec::new();
+            for it in ITEMS {
+                if !groups.contains(&it.group) {
+                    groups.push(it.group);
+                }
+            }
+            let ch = (lh * 1.3).round();
+            let mut x = x0;
+            for g in groups {
+                let (b, w, _) = self.text(fs, g, 0.95, false, None);
+                let bw = w + cw * 2.0;
+                if x > x0 && x + bw > x0 + width {
+                    x = x0;
+                    y += ch + lh * 0.3;
+                }
+                let r = Rect { x, y, w: bw, h: ch };
+                self.boxes.push((r, Paint::Border));
+                self.boxes.push((Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, Paint::Field));
+                self.labels.push(Label { buffer: b, x: x + cw, y: y + (ch - lh * 0.95) / 2.0, paint: Paint::Text });
+                self.hits.push((r, Hit::Jump(g)));
+                x += bw + cw * 0.6;
+            }
+            y += ch;
+        }
+        y += lh;
 
         let mut group = "";
         let mut any = false;
@@ -341,6 +387,7 @@ impl SettingsPage {
             if it.group != group {
                 group = it.group;
                 y += lh * 0.4;
+                self.group_y.push((group, y));
                 let (b, _, h) = self.text(fs, group, 1.2, true, None);
                 self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Text });
                 y += h + lh * 0.2;
@@ -351,7 +398,7 @@ impl SettingsPage {
             self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Text });
             y += h;
             let (b, _, h) = self.text(fs, it.help, 0.95, false, Some(width));
-            self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Dim });
+            self.labels.push(Label { buffer: b, x: x0, y, paint: Paint::Help });
             y += h + lh * 0.3;
             let value = value_of(settings, it);
             let ch = (lh * 1.4).round();
@@ -455,6 +502,8 @@ impl SettingsPage {
         let color = |p: Paint| match p {
             Paint::Title | Paint::Text => theme.text,
             Paint::Dim => theme.gutter_text,
+            // Descriptions must stay readable: the text color, only a little lighter.
+            Paint::Help => theme.text.with_alpha(0xA8),
             Paint::Accent => theme.accent,
             Paint::OnAccent => theme.background,
             Paint::Field => theme.current_line,
@@ -514,6 +563,13 @@ impl SettingsPage {
         let committed = self.commit(settings);
         let action = match hit {
             None | Some(Hit::Filter) => PageAction::None,
+            Some(Hit::Jump(g)) => {
+                if let Some(&(_, y)) = self.group_y.iter().find(|(n, _)| *n == g) {
+                    let max = (self.content_h - self.area.h).max(0.0);
+                    self.scroll_y = (y - self.ui.line_h * 0.5).clamp(0.0, max);
+                }
+                PageAction::None
+            }
             Some(Hit::OpenFile) => PageAction::OpenFile,
             Some(Hit::Dropdown(i)) => {
                 // Below the box, in window coordinates.

@@ -18,6 +18,11 @@ mod config;
 mod ctxmenu;
 mod custom_keys;
 mod debug;
+mod debug_adapters;
+mod emmet;
+mod preview;
+mod test_panel;
+mod testing;
 mod dock;
 mod diff_view;
 mod editor;
@@ -31,6 +36,7 @@ mod leader;
 mod lsp;
 mod markdown;
 mod menu;
+mod merge;
 mod metrics;
 mod palette;
 mod popup;
@@ -41,13 +47,17 @@ mod search_panel;
 mod settings;
 mod settings_page;
 mod tasks;
+mod tools;
 mod welcome;
+mod servers;
 mod snippets;
 mod terminal;
 mod vyre_link;
 mod theme;
 mod vscode_theme;
 mod workspace;
+mod session;
+mod alert;
 mod plugins;
 mod update;
 
@@ -55,6 +65,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The run plan for a folder and file, and when it was found.
+struct RunCache {
+    root: Option<PathBuf>,
+    file: Option<PathBuf>,
+    at: Instant,
+    plan: Option<tasks::RunPlan>,
+}
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -83,6 +101,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long the mouse rests on a header button before its tooltip shows.
 const HEADER_TIP_DELAY: Duration = Duration::from_millis(700);
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
+/// How long popups and the compact side bar take to glide in.
+const ANIM_POPUP_MS: u64 = 90;
+const ANIM_PEEK_MS: u64 = 120;
 const LEADER_POPUP_DELAY: Duration = Duration::from_millis(300);
 const CONFIRM_TIME: Duration = Duration::from_secs(3);
 const HOVER_DELAY: Duration = Duration::from_millis(600);
@@ -99,6 +120,8 @@ enum UserEvent {
     Claude,
     Update,
     Task,
+    Tools,
+    Tests,
 }
 
 /// Startup profiling: logs elapsed time and RAM after each startup stage.
@@ -227,6 +250,7 @@ enum Focus {
     Git,
     Debug,
     Problems,
+    Tests,
 }
 
 use dock::Panel;
@@ -262,8 +286,8 @@ struct Split {
     tab_spans: Vec<(f32, f32)>,
 }
 
-/// Colored tab labels and the x range of each tab.
-type TabBar = (Vec<(String, Rgba)>, Vec<(f32, f32)>);
+/// Colored tab labels (italic or not) and the byte range of each tab in their text.
+type TabBar = (Vec<(String, Rgba, bool)>, Vec<std::ops::Range<usize>>);
 
 /// Cells at the end of a tab for its close button.
 const TAB_CLOSE_CELLS: usize = 4;
@@ -273,26 +297,80 @@ fn tab_close_span((_, x1): (f32, f32), cw: f32) -> (f32, f32) {
     (x1 - cw * (TAB_CLOSE_CELLS as f32 - 0.6), x1 - cw * 0.9)
 }
 
-/// Labels and screen spans of a tab bar.
-fn tab_bar_spans(tabs: &[EditorView], active: usize, x0: f32, cw: f32, theme: &Theme) -> TabBar {
-    let mut x = x0;
+/// Labels of a tab bar and the byte range of each tab; `lead` and `trail` are the spaces before
+/// the badge and after the name (room for the close button).
+fn tab_bar_labels(tabs: &[EditorView], active: usize, theme: &Theme, lead: &str, trail: &str) -> TabBar {
+    let mut at = 0;
     let (mut labels, mut spans) = (Vec::new(), Vec::new());
     for (i, t) in tabs.iter().enumerate() {
         // "  C# Program.cs    ": badge, name, and room for the close button (drawn on top).
         // The lone empty tab is the start page.
         let welcome = tabs.len() == 1 && t.is_untouched();
         let name = if welcome { "Welcome".to_string() } else { t.file_name() };
-        let (badge, badge_color) = if welcome { ("✦", theme.accent) } else { chrome::file_badge(&name, theme.dark) };
+        let (badge, badge_color) = if welcome {
+            ("✦", theme.accent)
+        } else if t.settings_page {
+            ("⚙", theme.accent)
+        } else {
+            chrome::file_badge(&name, theme.dark)
+        };
         let text_color = if i == active { theme.tab_text_active } else { theme.tab_text };
-        let cells = 2 + 2 + 1 + name.chars().count() + TAB_CLOSE_CELLS;
-        let w = cells as f32 * cw;
-        spans.push((x, x + w));
-        x += w;
-        labels.push(("  ".to_string(), text_color));
-        labels.push((badge.to_string(), if i == active { badge_color } else { badge_color.with_alpha(0xB0) }));
-        labels.push((format!(" {name}{}", " ".repeat(TAB_CLOSE_CELLS)), text_color));
+        let start = at;
+        labels.push((lead.to_string(), text_color, false));
+        labels.push((badge.to_string(), if i == active { badge_color } else { badge_color.with_alpha(0xB0) }, false));
+        // A preview tab: the name in italics (a slightly other color, so it is shaped again).
+        let name_color = if t.preview { text_color.with_alpha(0xE8) } else { text_color };
+        labels.push((" ".to_string(), text_color, false));
+        labels.push((name, name_color, t.preview));
+        labels.push((trail.to_string(), text_color, false));
+        at += labels[labels.len() - 5..].iter().map(|(t, ..)| t.len()).sum::<usize>();
+        spans.push(start..at);
     }
     (labels, spans)
+}
+
+/// Moves everything of one layer (for an animation), clip rectangles included.
+fn shift_layer(cards: &mut [RoundRect], quads: &mut [Quad], text: &mut [TextBlock<'_>], dx: f32, dy: f32) {
+    for c in cards.iter_mut() {
+        c.x += dx;
+        c.y += dy;
+    }
+    for q in quads.iter_mut() {
+        q.x += dx;
+        q.y += dy;
+    }
+    let (ix, iy) = (dx as i32, dy as i32);
+    for t in text.iter_mut() {
+        t.x += dx;
+        t.y += dy;
+        if let Some(c) = &mut t.clip {
+            *c = [c[0] + ix, c[1] + iy, c[2] + ix, c[3] + iy];
+        }
+    }
+}
+
+/// The screen x range of each byte range in a shaped line (its first glyph to its last).
+fn glyph_spans(buf: &Buffer, ranges: &[std::ops::Range<usize>], x0: f32) -> Vec<(f32, f32)> {
+    let Some(run) = buf.layout_runs().next() else { return vec![(x0, x0); ranges.len()] };
+    ranges
+        .iter()
+        .map(|r| {
+            let gs = run.glyphs.iter().filter(|g| r.contains(&g.start));
+            let (a, b) = gs.fold((f32::MAX, f32::MIN), |(a, b), g| (a.min(g.x), b.max(g.x + g.w)));
+            if a <= b { (x0 + a, x0 + b) } else { (x0, x0) }
+        })
+        .collect()
+}
+
+/// Spaces in the interface font that are about `cells` code cells wide.
+fn ui_spaces(cells: f32, cw: f32, space_w: f32) -> String {
+    " ".repeat(((cells * cw) / space_w.max(1.0)).ceil().max(1.0) as usize)
+}
+
+/// The text style of one part of a tab label.
+fn tab_attrs<'a>(attrs: &Attrs<'a>, color: Rgba, italic: bool) -> Attrs<'a> {
+    let a = attrs.clone().color(color.to_glyphon());
+    if italic { a.style(wyven_render::Style::Italic) } else { a }
 }
 
 /// A clickable part of the status bar.
@@ -302,6 +380,10 @@ enum StatusItem {
     Problems,
     Language,
     LineEnding,
+    /// "Search Ctrl+Q": the central search field.
+    Search,
+    /// "Commands Alt": the leader menu.
+    Commands,
 }
 
 /// The x range of each clickable part in a shaped line of text (byte ranges of the parts).
@@ -411,6 +493,8 @@ enum Overlay {
     References(menu::Menu),
     /// Alt → d → w: expression to watch.
     Watch(menu::Prompt),
+    /// Condition (or, with `log`, message) of the breakpoint on `line`.
+    BreakpointEdit { prompt: menu::Prompt, line: usize, log: bool },
     /// Alt → a → k: the Anthropic API key.
     ApiKey(menu::Prompt),
 }
@@ -449,6 +533,9 @@ struct Layout {
     tabs2: Option<Rect>,
     editor2: Option<Rect>,
     status: Rect,
+    /// Compact mode with the side bar floated in: the area it covers (activity bar and the
+    /// panes docked left), drawn above the code.
+    peek: Option<Rect>,
 }
 
 struct State {
@@ -456,6 +543,9 @@ struct State {
     renderer: Renderer,
     theme: Theme,
     family: String,
+    /// The interface font (tabs, explorer, menus, status bar) and the width of its space.
+    ui_family: String,
+    ui_space_w: f32,
     font_pt: f32,
     font: FontMetrics,
     ui_font: FontMetrics,
@@ -478,8 +568,14 @@ struct State {
     status_texts: (String, String, String),
     /// ×, ● and ▶ (run) for the tab bar.
     tab_icons: (Buffer, Buffer, Buffer),
+    /// Errors that must not be missed, as a card above the status bar.
+    alert: alert::Alert,
+    /// The last click on a file in the explorer (for double clicks).
+    explorer_click: Option<(Instant, PathBuf)>,
     /// The mouse is over the run button.
     run_hover: bool,
+    /// What ▶ runs for (folder, file), checked again after a moment (files may appear).
+    run_cache: std::cell::RefCell<Option<RunCache>>,
 
     explorer: Option<Explorer>,
     /// Where the panels are docked and which ones show.
@@ -533,6 +629,16 @@ struct State {
     servers: HashMap<lsp::ServerKind, lsp::LanguageServer>,
     /// Languages whose server could not start (not retried).
     lsp_failed: HashSet<lsp::ServerKind>,
+    /// A language server being installed in a terminal (looked for until it is there).
+    lsp_install_pending: Option<(lsp::ServerKind, Instant, Instant)>,
+    /// Formatters and linters (Prettier, Ruff, Black, ESLint).
+    tools: tools::Tools,
+    /// Live preview server for web pages (reloads on save).
+    web_preview: Option<preview::Preview>,
+    /// Files whose language-server formatting should be saved when it arrives.
+    format_then_save: HashSet<PathBuf>,
+    /// Files linted since they were opened.
+    linted: HashSet<PathBuf>,
     completion: Option<completion::Completion>,
     tooltip: Option<completion::Tooltip>,
     /// Where and since when the mouse rests (for hover info).
@@ -563,6 +669,13 @@ struct State {
     git: git_panel::GitPanel,
     debugger: debug::Debugger,
     problems: problems::ProblemsPanel,
+    tests: test_panel::TestPanel,
+    /// The branch list was opened to merge a branch (not to switch).
+    branch_merge: bool,
+    /// Alt → g → x was pressed once: a second press soon aborts.
+    abort_armed: Option<Instant>,
+    /// A test run asked for before the tests were found.
+    pending_test_run: Option<(test_panel::KeyRun, Option<Vec<usize>>)>,
     welcome: welcome::Welcome,
     /// Recent projects for the start page, and when they were read.
     welcome_recent: Option<(Instant, Vec<PathBuf>)>,
@@ -587,8 +700,27 @@ struct State {
     plugins: plugins::Plugins,
     /// Organize usings in two steps (C#): 1 = remove unused, 2 = sort.
     organize_step: Option<u8>,
+    /// The cursor's (file, version, line) waiting to ask for the lightbulb, and since when.
+    bulb_wait: Option<((PathBuf, u64, usize), Instant)>,
+    /// The (file, version, line) last asked about.
+    bulb_asked: Option<(PathBuf, u64, usize)>,
     /// Zen mode: only the text, fullscreen; and when Esc was last pressed (twice leaves).
     zen: bool,
+    /// Compact mode: the side bar is floated in (the mouse touched the left edge, or a panel
+    /// there got the focus from the keyboard, which `peek_key` remembers).
+    peek: bool,
+    peek_key: bool,
+    /// A panel of the side bar had the focus at the last check (to notice it getting it).
+    peek_focus_was: bool,
+    /// The mouse left the window (its last position stays in `mouse`).
+    mouse_outside: bool,
+    /// Animations: when the current popup and the floated-in side bar appeared, and the wheel
+    /// scrolling still to do (pixels) with the time of the last step.
+    anim_overlay: Option<Instant>,
+    anim_overlay_kind: Option<std::mem::Discriminant<Overlay>>,
+    anim_peek: Option<Instant>,
+    wheel_left: f32,
+    wheel_last: Instant,
     last_escape: Option<Instant>,
     split: Option<Split>,
     /// Shortcuts from keymap.toml.
@@ -621,6 +753,10 @@ struct State {
     update_manual: bool,
     /// The `.code-workspace` file the workspace came from (folders are written back to it).
     workspace_file: Option<PathBuf>,
+    /// Open files of the project: brought back once at start, then saved when they change.
+    session_restored: bool,
+    session_saved: Option<(PathBuf, session::Session)>,
+    next_session_check: Instant,
     /// The file Git last followed (the panel shows the repository of the active file).
     git_followed: Option<PathBuf>,
 
@@ -770,6 +906,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => {
                 if state.confirm_close_window() {
+                    state.save_session();
                     state.debugger.stop();
                     for server in state.servers.values_mut() {
                         server.shutdown();
@@ -818,6 +955,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 state.mouse.x = x;
                 state.mouse.y = y;
+                state.mouse_outside = false;
+                state.update_peek();
                 if let Some((i, _)) = state.resizing {
                     state.resize_split(i, x, y);
                 }
@@ -896,8 +1035,10 @@ impl ApplicationHandler<UserEvent> for App {
                     state.run_hover = run_hover;
                     state.tooltip = run_hover.then(|| {
                         let r = state.run_button().unwrap_or_default();
+                        let what = state.run_target().map_or_else(String::new, |p| p.label().to_string());
                         let fs = state.renderer.font_system();
-                        let tip = "Run the project in a terminal (Alt → r → r) · F5 debugs · Ctrl+Shift+B builds";
+                        let tip = format!("{what} (Alt → r → r) · F5 debugs · Ctrl+Shift+B builds");
+                        let tip = tip.as_str();
                         let tx = (r.x + r.w - state.ui_font.cell_w * tip.chars().count() as f32).max(0.0);
                         completion::Tooltip::new(fs, state.ui_font, &state.family, &state.theme, tip, tx, r.y + r.h + 6.0)
                     });
@@ -1007,9 +1148,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state: btn, button, .. } => {
+                if btn == ElementState::Pressed && state.alert.contains(state.mouse.x, state.mouse.y) {
+                    // A click on the error card closes it.
+                    state.alert.hide();
+                    state.window.request_redraw();
+                    return;
+                }
                 state.mouse_button(button, btn == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => state.wheel(delta),
+            WindowEvent::CursorLeft { .. } => {
+                // Off the window: a floated-in side bar goes again.
+                state.mouse_outside = true;
+                state.update_peek();
+            }
             WindowEvent::RedrawRequested => state.redraw(),
             _ => {}
         }
@@ -1027,6 +1179,8 @@ impl ApplicationHandler<UserEvent> for App {
                 UserEvent::Git => state.git_poll(),
                 UserEvent::Debug => state.debug_poll(),
                 UserEvent::Task => state.task_poll(),
+                UserEvent::Tests => state.tests_poll(),
+                UserEvent::Tools => state.tools_poll(),
                 UserEvent::Ai => state.ai_poll(),
                 UserEvent::Claude => state.claude_poll(),
                 UserEvent::Update => {
@@ -1047,6 +1201,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(state) = &mut self.state else { return };
         // "Save all and close" / "Close without saving" in the close dialog.
         if state.quit {
+            state.save_session();
             state.debugger.stop();
             for server in state.servers.values_mut() {
                 server.shutdown();
@@ -1066,7 +1221,22 @@ impl ApplicationHandler<UserEvent> for App {
             state.window.request_redraw();
         }
         let mut wake = state.next_stats;
+        if state.animating() {
+            state.window.request_redraw();
+        }
         state.explorer_disk_tick(now);
+        if let Some(due) = state.alert.due() {
+            if now >= due {
+                state.alert.hide();
+                state.window.request_redraw();
+            } else {
+                wake = wake.min(due);
+            }
+        }
+        if now >= state.next_session_check {
+            state.next_session_check = now + Duration::from_secs(2);
+            state.save_session();
+        }
         if let Some(due) = state.held_hints.as_ref().map(|h| h.0) {
             if now >= due {
                 if let Some((_, path, version, hints)) = state.held_hints.take()
@@ -1146,6 +1316,23 @@ impl ApplicationHandler<UserEvent> for App {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
+}
+
+/// The interface font from the settings if it is installed, otherwise the code font.
+fn choose_ui_family(fs: &FontSystem, wanted: &str, code: &str) -> String {
+    let wanted = wanted.trim();
+    let installed = !wanted.is_empty()
+        && fs.db().faces().any(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(wanted)));
+    if installed { wanted.to_string() } else { code.to_string() }
+}
+
+/// The width of a space in a font.
+fn space_width(fs: &mut FontSystem, family: &str, ui: FontMetrics) -> f32 {
+    let mut b = Buffer::new(fs, Metrics::new(ui.size, ui.line_h));
+    b.set_wrap(Wrap::None);
+    b.set_text("          ", &Attrs::new().family(Family::Name(family)), Shaping::Advanced, None);
+    b.shape_until_scroll(fs, false);
+    b.layout_runs().next().map_or(ui.cell_w, |r| r.line_w / 10.0)
 }
 
 fn font_metrics(fs: &mut FontSystem, family: &str, size: f32, line_height: f32) -> FontMetrics {
@@ -1239,6 +1426,9 @@ fn server_of<'a>(
     tab.lsp_kind().and_then(|k| servers.get_mut(&k))
 }
 
+/// How long the cursor rests on a line before its lightbulb is asked for.
+const BULB_DELAY: Duration = Duration::from_millis(350);
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -1256,12 +1446,15 @@ impl State {
             Ok(s) => (s, None),
             Err(e) => (settings::Settings::default(), Some(e)),
         };
+        servers::configure(&settings.lsp);
         let fs = renderer.font_system();
         let family = choose_family(fs, &settings.font.family);
         log::info!("font: {family}");
         let (size, lh) = (settings.font.size, settings.font.line_height);
         let font = font_metrics(fs, &family, size * scale, lh);
         let ui_font = font_metrics(fs, &family, size * scale * settings.ui.font_scale, lh);
+        let ui_family = choose_ui_family(fs, &settings.ui.font_family, &family);
+        let ui_space_w = space_width(fs, &ui_family, ui_font);
         let editor = EditorView::new(Document::default(), fs, font, family.clone());
         let ui_metrics = Metrics::new(ui_font.size, ui_font.line_h);
         let mut line_buffer = || {
@@ -1280,10 +1473,11 @@ impl State {
         let popup = Popup::new(fs, ui_font);
         let palette = Palette::new(fs, ui_font);
         let terminal_panel = terminal::TerminalPanel::new(fs, font, ui_font, family.clone());
-        let dock_bar = dock::DockBar::new(fs, ui_font, family.clone());
+        let dock_bar = dock::DockBar::new(fs, ui_font, ui_family.clone());
         let tab_icons = Self::make_tab_icons(fs, ui_font);
+        let alert = alert::Alert::new(fs, ui_font);
         let activity = chrome::ActivityBar::new(fs, ui_font);
-        let settings_page = settings_page::SettingsPage::new(ui_font, family.clone());
+        let settings_page = settings_page::SettingsPage::new(ui_font, ui_family.clone());
         let find_bar = find::FindBar::new(fs, ui_font);
         let (initial_theme, theme_error) = match Theme::resolve(&settings.theme) {
             Ok(t) => (t, None),
@@ -1291,10 +1485,11 @@ impl State {
         };
         let find_labels = find::ToggleLabels::new(fs, ui_font, &family, &initial_theme);
         let search = search_panel::SearchPanel::new(fs, ui_font, family.clone());
-        let mut git = git_panel::GitPanel::new(fs, ui_font, family.clone());
+        let mut git = git_panel::GitPanel::new(fs, ui_font, ui_family.clone());
         let mut debugger = debug::Debugger::new(fs, ui_font, family.clone());
-        let problems = problems::ProblemsPanel::new(fs, ui_font, family.clone());
-        let welcome_page = welcome::Welcome::new(fs, ui_font, family.clone());
+        let problems = problems::ProblemsPanel::new(fs, ui_font, ui_family.clone());
+        let tests = test_panel::TestPanel::new(fs, ui_font, ui_family.clone());
+        let welcome_page = welcome::Welcome::new(fs, ui_font, ui_family.clone());
         let debug_proxy = proxy.clone();
         debugger.set_wake(move || {
             let _ = debug_proxy.send_event(UserEvent::Debug);
@@ -1304,11 +1499,18 @@ impl State {
             let _ = git_proxy.send_event(UserEvent::Git);
         });
 
+        let mut tools = tools::Tools::default();
+        let tools_proxy = proxy.clone();
+        tools.set_wake(Arc::new(move || {
+            let _ = tools_proxy.send_event(UserEvent::Tools);
+        }));
         let mut state = Self {
             window,
             renderer,
             theme: initial_theme,
             family,
+            ui_family,
+            ui_space_w,
             font_pt: settings.font.size,
             font,
             ui_font,
@@ -1322,7 +1524,10 @@ impl State {
             tab_spans: Vec::new(),
             tab_hover: None,
             tab_icons,
+            alert,
+            explorer_click: None,
             run_hover: false,
+            run_cache: Default::default(),
             tab_bar_keys: (0, 0),
             status_texts: Default::default(),
             explorer: None,
@@ -1341,7 +1546,7 @@ impl State {
             keymap: Keymap::default(),
             modifiers: ModifiersState::empty(),
             alt_alone: false,
-            mouse: Mouse { x: 0.0, y: 0.0, dragging: false, last_click: None, minimap_drag: None },
+            mouse: Mouse { x: -1.0, y: -1.0, dragging: false, last_click: None, minimap_drag: None },
             clipboard: arboard::Clipboard::new().ok(),
             last_copy: None,
             status_left,
@@ -1368,6 +1573,10 @@ impl State {
             git,
             debugger,
             problems,
+            tests,
+            branch_merge: false,
+            abort_armed: None,
+            pending_test_run: None,
             welcome: welcome_page,
             welcome_recent: None,
             tasks: tasks::TaskRunner::default(),
@@ -1383,7 +1592,18 @@ impl State {
             theme_anchor: None,
             plugins: plugins::Plugins::new(),
             organize_step: None,
+            bulb_wait: None,
+            bulb_asked: None,
             zen: false,
+            peek: false,
+            peek_key: false,
+            peek_focus_was: false,
+            mouse_outside: true,
+            anim_overlay: None,
+            anim_overlay_kind: None,
+            anim_peek: None,
+            wheel_left: 0.0,
+            wheel_last: Instant::now(),
             last_escape: None,
             split: None,
             custom_keys: custom_keys::CustomKeys::default(),
@@ -1402,10 +1622,18 @@ impl State {
             update_offer: None,
             update_manual: false,
             workspace_file: None,
+            session_restored: false,
+            session_saved: None,
+            next_session_check: Instant::now(),
             git_followed: None,
             proxy,
             servers: HashMap::new(),
             lsp_failed: HashSet::new(),
+            lsp_install_pending: None,
+            tools,
+            web_preview: None,
+            format_then_save: HashSet::new(),
+            linted: HashSet::new(),
             completion: None,
             tooltip: None,
             hover_rest: None,
@@ -1452,11 +1680,13 @@ impl State {
         let (w, h) = (w as f32, h as f32);
         let scale = self.renderer.scale_factor();
         let zen = self.zen;
+        let compact = self.settings.ui.compact && !zen;
         let status_h = if zen { 0.0 } else { (self.ui_font.line_h * 1.3).round() };
         let tabs_h = if zen { 0.0 } else { (self.ui_font.line_h * 1.75).round() };
         let body_h = h - status_h;
         // Cards on a frame (Visual Studio 2026 style): a gap around and between them.
-        let act_w = if zen { 0.0 } else { (self.ui_font.line_h * 2.3).round() };
+        let full_act = (self.ui_font.line_h * 2.3).round();
+        let act_w = if zen || compact { 0.0 } else { full_act };
         let gap = if zen { 0.0 } else { (6.0 * scale).round() };
         let half = (gap / 2.0).round();
         let radius = (7.0 * scale).round();
@@ -1467,11 +1697,31 @@ impl State {
         if self.explorer.is_none() {
             view.hide(Panel::Explorer);
         }
-        let arranged = if zen {
+        // Compact mode: the panes docked left are left out, so the code keeps their room;
+        // floated in, they are placed as usual but on top of it.
+        let left: Vec<Panel> = Panel::ALL.into_iter().filter(|&p| self.dock.side_of(p) == Some(dock::Side::Left)).collect();
+        let mut slim = view.clone();
+        if compact {
+            for &p in &left {
+                slim.hide(p);
+            }
+        }
+        let mut arranged = if zen {
             dock::Arrangement::default()
         } else {
-            view.arrange(Rect { x: ox + half, y: oy + half, w: rw - gap, h: rh - gap }, gap)
+            slim.arrange(Rect { x: ox + half, y: oy + half, w: rw - gap, h: rh - gap }, gap)
         };
+        let mut peek = None;
+        if compact && self.peek {
+            let fx = full_act + half;
+            let full = view.arrange(Rect { x: fx + half, y: oy + half, w: w - full_act - 2.0 * gap, h: rh - gap }, gap);
+            let mut right = full_act;
+            for b in full.panes.into_iter().filter(|b| left.contains(&b.active)) {
+                right = right.max(b.rect.x + b.rect.w);
+                arranged.panes.push(b);
+            }
+            peek = Some(Rect { x: 0.0, y: 0.0, w: right + half, h: body_h });
+        }
         let editor_card = if zen {
             let col = (self.font.cell_w * 104.0).min(w);
             Rect { x: ((w - col) / 2.0).round(), y: 0.0, w: col, h: body_h }
@@ -1492,7 +1742,8 @@ impl State {
         };
         let (tabs, editor, preview) = fill(editor_card, preview_on);
         self.layout = Layout {
-            activity: Rect { x: 0.0, y: 0.0, w: act_w, h: body_h },
+            activity: Rect { x: 0.0, y: 0.0, w: if peek.is_some() { full_act } else { act_w }, h: body_h },
+            peek,
             editor_card,
             editor2_card: None,
             radius,
@@ -1549,6 +1800,7 @@ impl State {
                 Panel::Git => self.git.set_area(c),
                 Panel::Debug => self.debugger.set_area(c),
                 Panel::Problems => self.problems.set_area(c),
+                Panel::Tests => self.tests.set_area(c),
                 Panel::Terminal => self.terminal.set_area(c),
             }
         }
@@ -1653,6 +1905,7 @@ impl State {
             Focus::Git => Some(Panel::Git),
             Focus::Debug => Some(Panel::Debug),
             Focus::Problems => Some(Panel::Problems),
+            Focus::Tests => Some(Panel::Tests),
             Focus::Terminal => Some(Panel::Terminal),
             Focus::Editor => None,
         }
@@ -1694,6 +1947,13 @@ impl State {
                 self.dock.show(p);
                 self.focus = Focus::Problems;
             }
+            Panel::Tests => {
+                self.dock.show(p);
+                self.focus = Focus::Tests;
+                if !self.tests.loaded {
+                    self.tests_refresh();
+                }
+            }
             Panel::Terminal => {
                 self.dock.show(p);
                 self.focus = Focus::Terminal;
@@ -1704,6 +1964,110 @@ impl State {
             }
         }
         self.dock_changed();
+    }
+
+    /// Advances what moves: the wheel scrolling still to do, and notes a popup that just opened.
+    fn step_animations(&mut self) {
+        let now = Instant::now();
+        if self.wheel_left != 0.0 {
+            let dt = now.duration_since(self.wheel_last).as_secs_f32();
+            self.wheel_last = now;
+            // Closes in exponentially: about 95 % after 100 ms.
+            let mut step = self.wheel_left * (1.0 - (-dt / 0.033).exp());
+            if (self.wheel_left - step).abs() < 0.5 {
+                step = self.wheel_left;
+            }
+            self.wheel_left -= step;
+            self.editor_mut().scroll_pixels(step);
+        }
+        let kind = (!matches!(self.overlay, Overlay::None)).then(|| std::mem::discriminant(&self.overlay));
+        if kind != self.anim_overlay_kind {
+            self.anim_overlay_kind = kind;
+            self.anim_overlay = kind.map(|_| now);
+        }
+    }
+
+    /// An animation is underway (another frame is needed).
+    fn animating(&self) -> bool {
+        let running = |t: Option<Instant>, ms: u64| t.is_some_and(|t| t.elapsed() < Duration::from_millis(ms));
+        self.settings.ui.animations
+            && (self.wheel_left != 0.0
+                || running(self.anim_overlay, ANIM_POPUP_MS)
+                || running(self.anim_peek, ANIM_PEEK_MS)
+                || running(self.alert.since(), ANIM_POPUP_MS))
+    }
+
+    /// Progress 0…1 of an animation that started at `since` (eased out), 1 when off.
+    fn anim_progress(&self, since: Option<Instant>, ms: u64) -> f32 {
+        if !self.settings.ui.animations {
+            return 1.0;
+        }
+        let Some(t) = since else { return 1.0 };
+        let p = (t.elapsed().as_secs_f32() * 1000.0 / ms as f32).clamp(0.0, 1.0);
+        1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p)
+    }
+
+    /// Compact mode: `x` is over the floated-in side bar.
+    fn in_peek(&self, x: f32) -> bool {
+        self.layout.peek.is_some_and(|r| x >= r.x && x < r.x + r.w)
+    }
+
+    /// Alt → v → k: compact mode on/off, saved in settings.toml.
+    fn toggle_compact(&mut self) {
+        let on = !self.settings.ui.compact;
+        self.settings.ui.compact = on;
+        self.peek = false;
+        self.peek_key = false;
+        if on && self.focused_panel().is_some_and(|p| self.dock.side_of(p) == Some(dock::Side::Left)) {
+            self.focus = Focus::Editor;
+        }
+        self.relayout();
+        let label = if on { "Compact mode: the side bar floats in at the left edge" } else { "Compact mode off" };
+        match settings::store_value(Some("ui"), "compact", if on { "true" } else { "false" }) {
+            Ok(()) => {
+                self.settings_mtime = settings::modified();
+                self.show(label);
+            }
+            Err(e) => self.show(format!("{label} (not saved: {e})")),
+        }
+    }
+
+    /// Compact mode: floats the side bar in when the mouse touches the left edge (a 24 px
+    /// zone) or a panel there gets the focus from the keyboard; out again when the mouse
+    /// leaves it (or, opened by keyboard, the focus does).
+    fn update_peek(&mut self) {
+        let compact = self.settings.ui.compact && !self.zen;
+        let focus_left = self.focused_panel().is_some_and(|p| self.dock.side_of(p) == Some(dock::Side::Left));
+        let gained = focus_left && !self.peek_focus_was;
+        self.peek_focus_was = focus_left;
+        let scale = self.renderer.scale_factor();
+        let x = if self.mouse_outside { -1.0 } else { self.mouse.x };
+        let want = if !compact {
+            false
+        } else if self.peek {
+            let over = self.layout.peek.is_some_and(|r| x >= 0.0 && x < r.x + r.w + 8.0 * scale);
+            let busy = !matches!(self.overlay, Overlay::None) || self.panel_drag.is_some() || self.resizing.is_some();
+            over || busy || (self.peek_key && focus_left)
+        } else if gained {
+            self.peek_key = true;
+            true
+        } else {
+            self.peek_key = false;
+            x >= 0.0 && x <= 24.0 * scale
+        };
+        if want == self.peek {
+            return;
+        }
+        self.peek = want;
+        self.anim_peek = want.then(Instant::now);
+        if !want {
+            self.peek_key = false;
+            if focus_left {
+                self.focus = Focus::Editor;
+                self.peek_focus_was = false;
+            }
+        }
+        self.relayout();
     }
 
     /// Alt → v → z: everything but the text disappears, the window goes fullscreen.
@@ -1827,10 +2191,23 @@ impl State {
         (close, dot, run)
     }
 
-    /// The ▶ button at the right end of the tab bar.
+    /// What ▶ runs for the active file and folder (`None`: nothing to run, no button).
+    fn run_target(&self) -> Option<tasks::RunPlan> {
+        let root = self.active_root();
+        let file = self.editor().doc.path().map(Path::to_path_buf);
+        let mut cache = self.run_cache.borrow_mut();
+        let fresh = cache.as_ref().is_some_and(|c| c.root == root && c.file == file && c.at.elapsed() < Duration::from_secs(3));
+        if !fresh {
+            let plan = tasks::run_plan(root.as_deref(), file.as_deref());
+            *cache = Some(RunCache { root, file, at: Instant::now(), plan });
+        }
+        cache.as_ref().and_then(|c| c.plan.clone())
+    }
+
+    /// The ▶ button at the right end of the tab bar, only when there is something to run.
     fn run_button(&self) -> Option<Rect> {
         let t = self.layout.tabs;
-        if self.zen || t.h <= 0.0 || self.explorer.is_none() {
+        if self.zen || t.h <= 0.0 || self.tabs[self.active].settings_page || self.run_target().is_none() {
             return None;
         }
         let s = (t.h * 0.8).round();
@@ -1840,7 +2217,7 @@ impl State {
     fn show_context(&mut self, b: ctxmenu::MenuBuilder, x: f32, y: f32) {
         let (w, h) = self.renderer.size();
         let fs = self.renderer.font_system();
-        let menu = b.build(fs, self.ui_font, &self.family, x, y, (w as f32, h as f32));
+        let menu = b.build(fs, self.ui_font, &self.ui_family, x, y, (w as f32, h as f32));
         self.overlay = Overlay::Context(menu);
         self.tooltip = None;
         self.window.request_redraw();
@@ -1936,6 +2313,7 @@ impl State {
                 .separator()
                 .item("Rename Symbol …", "F2", C::Run(K::Rename))
                 .item("Quick Actions …", "Ctrl+.", C::Run(K::QuickActions))
+                .item("Refactor …", "Ctrl+Shift+R", C::Run(K::Refactor))
                 .item("Format Document", "Ctrl+K Ctrl+D", C::Run(K::Format))
                 .separator();
         }
@@ -2231,6 +2609,11 @@ impl State {
                 b = b.separator().item("Plain Text", "", C::SetLanguage(None));
                 self.show_context(b, x, top);
             }
+            StatusItem::Search => self.open_palette(""),
+            StatusItem::Commands => {
+                self.overlay = Overlay::Leader { group: "", since: Instant::now(), shown: true };
+                self.window.request_redraw();
+            }
             StatusItem::LineEnding => {
                 let b = ctxmenu::MenuBuilder::new()
                     .item("LF (Linux, macOS, git default)", "", C::SetLineEnding(false))
@@ -2253,6 +2636,7 @@ impl State {
             }
             B::Refresh => match panel {
                 Panel::Git => self.git.refresh_status(),
+                Panel::Tests => self.tests_refresh(),
                 _ => self.after_files_changed(),
             },
             B::CollapseAll => {
@@ -2266,6 +2650,7 @@ impl State {
                 self.open_profiles_menu(x, y);
             }
             B::ToggleOutput => self.problems.toggle_view(),
+            B::RunTests => self.tests_run(test_panel::KeyRun::All),
             B::Close => {
                 self.close_panel(panel);
                 self.dock_changed();
@@ -2373,7 +2758,7 @@ impl State {
                     self.dock_changed();
                     self.show(format!("Layout “{name}”"));
                 }
-                None => self.show(format!("Layout “{name}” could not be read")),
+                None => self.warn(format!("Layout “{name}” could not be read")),
             },
             _ => {}
         }
@@ -2685,6 +3070,8 @@ impl State {
         let lh = self.settings.font.line_height;
         self.font = font_metrics(fs, &family, self.font_pt * scale, lh);
         self.ui_font = font_metrics(fs, &family, self.font_pt * scale * self.settings.ui.font_scale, lh);
+        self.ui_family = choose_ui_family(fs, &self.settings.ui.font_family, &family);
+        self.ui_space_w = space_width(fs, &self.ui_family, self.ui_font);
         let (font, ui) = (self.font, self.ui_font);
         for t in &mut self.tabs {
             t.set_font(self.renderer.font_system(), font);
@@ -2707,8 +3094,9 @@ impl State {
         self.git.set_font(ui);
         self.debugger.set_font(ui);
         self.problems.set_font(ui);
+        self.tests.set_font(ui);
         self.welcome.set_font(ui);
-        self.settings_page.set_font(ui, self.family.clone());
+        self.settings_page.set_font(ui, self.ui_family.clone());
         self.dock_bar.set_font(self.renderer.font_system(), ui);
         self.tab_icons = Self::make_tab_icons(self.renderer.font_system(), ui);
         self.activity.set_font(self.renderer.font_system(), ui);
@@ -2725,6 +3113,14 @@ impl State {
 
     fn show(&mut self, msg: impl Into<String>) {
         self.message = Some((msg.into(), Instant::now()));
+    }
+
+    /// An error that must not be missed: a card above the status bar, and the status text.
+    fn warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.alert.show(self.renderer.font_system(), self.ui_font, &self.ui_family, &self.theme, &msg);
+        self.show(msg);
+        self.window.request_redraw();
     }
 
     /// Returns true if `what` was armed for `index` within the last seconds; otherwise arms it.
@@ -2776,8 +3172,9 @@ impl State {
     }
 
     fn open_roots(&mut self, roots: Vec<PathBuf>, file: Option<PathBuf>) {
+        self.save_session();
         let fs = self.renderer.font_system();
-        let mut ex = Explorer::new(roots[0].clone(), fs, self.ui_font, self.family.clone());
+        let mut ex = Explorer::new(roots[0].clone(), fs, self.ui_font, self.ui_family.clone());
         for r in &roots[1..] {
             ex.add_root(r.clone());
         }
@@ -2790,6 +3187,106 @@ impl State {
         self.follow_git(true);
         self.claude_workspace_changed();
         self.relayout();
+        if !self.session_restored {
+            self.session_restored = true;
+            self.restore_session();
+        }
+    }
+
+    /// What the session is saved under: the workspace file, else the main folder.
+    fn session_key(&self) -> Option<PathBuf> {
+        self.workspace_file.clone().or_else(|| self.project_root().map(Path::to_path_buf))
+    }
+
+    /// The open files as they are now (files without a name and the settings page left out).
+    fn current_session(&self) -> session::Session {
+        let half = |tabs: &[EditorView], active: usize| {
+            let mut h = session::Half::default();
+            for (i, t) in tabs.iter().enumerate() {
+                let Some(path) = t.doc.path() else { continue };
+                if t.settings_page {
+                    continue;
+                }
+                if i == active {
+                    h.active = h.tabs.len();
+                }
+                let r = t.doc.selection().primary();
+                h.tabs.push(session::Tab { path: path.to_path_buf(), cursor: r.head, anchor: r.anchor, scroll: t.scroll_line });
+            }
+            h
+        };
+        let mine = half(&self.tabs, self.active);
+        match &self.split {
+            None => session::Session { first: mine, split: None, stamp: 0 },
+            Some(sp) => {
+                let other = half(&sp.tabs, sp.active);
+                let (first, second) = if sp.focused_first { (mine, other) } else { (other, mine) };
+                session::Session {
+                    first,
+                    split: Some(session::Split { vertical: sp.vertical, second, focus_first: sp.focused_first }),
+                    stamp: 0,
+                }
+            }
+        }
+    }
+
+    /// Writes the session when it changed since the last write.
+    fn save_session(&mut self) {
+        if !self.session_restored {
+            return;
+        }
+        let Some(key) = self.session_key() else { return };
+        let now = self.current_session();
+        if self.session_saved.as_ref().is_some_and(|(k, s)| *k == key && *s == now) {
+            return;
+        }
+        session::save(&key, &now);
+        self.session_saved = Some((key, now));
+    }
+
+    /// Opens the files of the last session of this project again.
+    fn restore_session(&mut self) {
+        let Some(key) = self.session_key() else { return };
+        let Some(saved) = session::load(&key) else { return };
+        self.open_half(&saved.first);
+        if let Some(sp) = &saved.split {
+            // The new half starts with a copy of the active file; it goes if it was not there.
+            self.split_editor(sp.vertical);
+            let twin = self.tabs.first().and_then(|t| t.doc.path()).map(Path::to_path_buf);
+            self.open_half(&sp.second);
+            if let Some(twin) = twin
+                && !sp.second.tabs.iter().any(|t| t.path == twin)
+                && let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(twin.as_path()))
+                && self.tabs.len() > 1
+            {
+                self.close_tab(i);
+                let active = sp.second.tabs.get(sp.second.active).map(|t| t.path.clone());
+                if let Some(i) = active.and_then(|a| self.tab_for(&a)) {
+                    self.activate(i);
+                }
+            }
+            if sp.focus_first {
+                self.focus_other_half();
+            }
+        }
+        self.session_saved = Some((key, self.current_session()));
+        self.message = None;
+    }
+
+    /// Opens the tabs of one half with their cursor and scroll position.
+    fn open_half(&mut self, half: &session::Half) {
+        for t in &half.tabs {
+            self.open_path(&t.path);
+            let ed = self.editor_mut();
+            let len = ed.doc.text().len_chars();
+            let (head, anchor) = (t.cursor.min(len), t.anchor.min(len));
+            ed.doc.set_selection(wyven_buffer::Selection::single(wyven_buffer::Range::new(anchor, head)));
+            let lines = ed.doc.text().len_lines();
+            ed.scroll_line = t.scroll.min(lines.saturating_sub(1));
+        }
+        if let Some(i) = half.tabs.get(half.active).and_then(|t| self.tab_for(&t.path)) {
+            self.activate(i);
+        }
     }
 
     /// What an explorer operation acts on: the explorer's selection while it has the focus,
@@ -2961,7 +3458,7 @@ impl State {
             return;
         }
         if let Err(e) = trash::delete(path) {
-            self.show(format!("Could not move to the recycle bin: {e}"));
+            self.warn(format!("Could not move to the recycle bin: {e}"));
             return;
         }
         while let Some(i) = self.tabs.iter().position(&inside) {
@@ -3179,6 +3676,33 @@ impl State {
     }
 
     /// Opens a file in a tab (or switches to it if it is already open).
+    /// Opens a file from the explorer: `preview` replaces the last preview tab (if it is still
+    /// unchanged) instead of adding one more tab; otherwise the file stays open.
+    fn open_preview(&mut self, path: &Path, preview: bool) {
+        if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
+            if !preview {
+                self.tabs[i].preview = false;
+            }
+            self.open_path(path);
+            return;
+        }
+        let old = self.tabs.iter().position(|t| t.preview && !t.doc.is_dirty());
+        let before = self.tabs.len();
+        self.open_path(path);
+        let Some(new) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) else { return };
+        self.tabs[new].preview = preview;
+        // The new tab was added: the old preview tab goes (it is unchanged, so no question).
+        if preview
+            && self.tabs.len() > before
+            && let Some(old) = old
+        {
+            self.close_tab(old);
+            if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
+                self.activate(i);
+            }
+        }
+    }
+
     fn open_path(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
             self.activate(i);
@@ -3187,14 +3711,14 @@ impl State {
                 match Document::open(path) {
                     Ok(d) => d,
                     Err(e) => {
-                        self.show(format!("{} cannot be opened: {e}", file_name(path)));
+                        self.warn(format!("{} cannot be opened: {e}", file_name(path)));
                         return;
                     }
                 }
             } else {
                 let mut d = Document::default();
                 if let Err(e) = d.save_as(path.to_path_buf()) {
-                    self.show(format!("{} cannot be created: {e}", file_name(path)));
+                    self.warn(format!("{} cannot be created: {e}", file_name(path)));
                     return;
                 }
                 d
@@ -3204,8 +3728,8 @@ impl State {
             view.set_area(self.layout.editor);
             self.configure_view(&mut view);
             self.git.load_head(path);
-            if let Some(lines) = self.breakpoint_store.get(path) {
-                view.set_breakpoints(lines.clone());
+            if let Some(bps) = self.breakpoint_store.get(path) {
+                view.set_breakpoint_specs(bps.clone());
             }
             if self.tabs[self.active].is_untouched() {
                 self.tabs[self.active] = view;
@@ -3268,7 +3792,7 @@ impl State {
             if tab.breakpoints().is_empty() {
                 self.breakpoint_store.remove(p);
             } else {
-                self.breakpoint_store.insert(p.to_path_buf(), tab.breakpoints().to_vec());
+                self.breakpoint_store.insert(p.to_path_buf(), tab.breakpoint_specs());
             }
             self.closed.push(p.to_path_buf());
             for server in self.servers.values_mut() {
@@ -3349,6 +3873,83 @@ impl State {
 
     fn save(&mut self) {
         self.save_with(true);
+        if self.settings.editor.format_on_save && self.editor().doc.path().is_some() && !self.editor().doc.is_dirty() {
+            self.request_format(true);
+        }
+    }
+
+    /// Saves tab `i` without a message (after its formatting arrived).
+    fn save_tab_quietly(&mut self, i: usize) {
+        let was = self.active;
+        self.active = i;
+        self.save_with(false);
+        self.active = was;
+    }
+
+    /// Runs the linter of a tab's file in the background (nothing without one); its tests are
+    /// read again too.
+    fn lint_tab(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(i)
+            && let Some(path) = t.doc.path()
+        {
+            let text = t.doc.text().to_string();
+            let path = path.to_path_buf();
+            self.tests.file_saved(&path, &text);
+        }
+        if !self.settings.editor.lint {
+            return;
+        }
+        let t = &self.tabs[i];
+        if let Some(path) = t.doc.path() {
+            self.tools.lint(path, t.doc.text().to_string());
+        }
+    }
+
+    /// Formatted text and lint findings from the background.
+    fn tools_poll(&mut self) {
+        for msg in self.tools.poll() {
+            match msg {
+                tools::ToolMsg::Formatted { path, version, result, then_save, tool } => {
+                    let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path.as_path())) else { continue };
+                    let text = match result {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.show(e);
+                            continue;
+                        }
+                    };
+                    let ed = &mut self.tabs[i];
+                    if ed.doc.version() != version {
+                        continue; // typed meanwhile: the result is for an older text
+                    }
+                    match tools::minimal_change(&ed.doc.text().to_string(), &text) {
+                        None => {
+                            if !then_save {
+                                self.show(format!("Already formatted ({tool})"));
+                            }
+                        }
+                        Some((start, end, text)) => {
+                            ed.doc.apply_changes(vec![wyven_buffer::Change { start, end, text }]);
+                            ed.after_edit();
+                            let version = self.tabs[i].doc.version();
+                            for server in self.servers.values_mut() {
+                                server.changed(&path, version);
+                            }
+                            if then_save {
+                                self.save_tab_quietly(i);
+                            }
+                            self.show(format!("Formatted with {tool}"));
+                        }
+                    }
+                }
+                tools::ToolMsg::Linted { path, diagnostics } => {
+                    self.tools.lint.insert(path.clone(), diagnostics);
+                    self.apply_diagnostics(&path);
+                    self.refresh_problems();
+                }
+            }
+        }
+        self.window.request_redraw();
     }
 
     /// Saves the active file; `report`: say so in the status bar (not for auto save).
@@ -3371,6 +3972,7 @@ impl State {
                 let is_settings = ed.doc.path().is_some() && ed.doc.path() == settings::path().as_deref();
                 let is_keymap = ed.doc.path().is_some() && ed.doc.path() == custom_keys::path().as_deref();
                 let is_snippets = ed.doc.path().is_some_and(snippets::UserSnippets::is_snippet_file);
+                self.lint_tab(self.active);
                 if report {
                     self.show(format!("{name} saved"));
                 }
@@ -3392,7 +3994,7 @@ impl State {
                     self.git.refresh_status();
                 }
             }
-            Err(e) => self.show(format!("Save failed: {e}")),
+            Err(e) => self.warn(format!("Save failed: {e}")),
         }
     }
 
@@ -3492,7 +4094,7 @@ impl State {
                     ex.reveal(&path);
                 }
             }
-            Err(e) => self.show(format!("Save failed: {e}")),
+            Err(e) => self.warn(format!("Save failed: {e}")),
         }
     }
 
@@ -3585,6 +4187,8 @@ impl State {
     // ----- keyboard -----
 
     fn key_event(&mut self, event: &KeyEvent) {
+        // Typing never waits for an animation: wheel scrolling still underway stops.
+        self.wheel_left = 0.0;
         let key = event.key_without_modifiers();
         if event.state == ElementState::Released {
             match key {
@@ -3714,6 +4318,10 @@ impl State {
                 self.watch_key(event, &key);
                 return;
             }
+            Overlay::BreakpointEdit { .. } => {
+                self.breakpoint_edit_key(event, &key);
+                return;
+            }
             Overlay::None => {}
         }
 
@@ -3745,6 +4353,15 @@ impl State {
         if self.focus == Focus::Problems && self.panel_open(Panel::Problems) && !is_fkey {
             let action = self.problems.key(event);
             self.apply_problem_action(action);
+            return;
+        }
+        if self.focus == Focus::Tests && self.panel_open(Panel::Tests) && !is_fkey && !mods.control_key() && !mods.alt_key() {
+            let (action, run) = self.tests.key(event);
+            if let Some(run) = run {
+                self.tests_run(run);
+            }
+            self.apply_test_action(action);
+            self.window.request_redraw();
             return;
         }
         if self.focus == Focus::Debug && self.panel_open(Panel::Debug) && !is_fkey {
@@ -3911,7 +4528,9 @@ impl State {
                 }
                 Err(e) => {
                     self.lsp_failed.insert(kind);
-                    self.show(e);
+                    if !e.is_empty() {
+                        self.show(e);
+                    }
                 }
             }
         }
@@ -3921,6 +4540,98 @@ impl State {
                 && !server.is_open(path)
             {
                 server.open(path, t.doc.text().to_string(), t.doc.version());
+            }
+        }
+        // Linters look at each file once when it opens (and after every save).
+        let new: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].doc.path().is_some_and(|p| !self.linted.contains(p)))
+            .collect();
+        for i in new {
+            if let Some(p) = self.tabs[i].doc.path() {
+                self.linted.insert(p.to_path_buf());
+            }
+            self.lint_tab(i);
+        }
+    }
+
+    /// Installs the language server of the active file's language in a new terminal.
+    fn lsp_install(&mut self) {
+        let Some(kind) = self.editor().lsp_kind() else {
+            self.show(format!("Wyven has no language server for {}", self.editor().language_name()));
+            return;
+        };
+        if self.servers.contains_key(&kind) {
+            self.show(format!("The {} language server is already running (Alt → c → s restarts it)", kind.label()));
+            return;
+        }
+        let Some(cmd) = servers::install_command(kind) else {
+            match lsp::find_server(kind, &self.active_root().unwrap_or_default()) {
+                Err(e) if !e.is_empty() => self.show(e),
+                _ => self.show(format!("Wyven cannot install the {} language server by itself", kind.label())),
+            }
+            return;
+        };
+        if cmd.starts_with("npm")
+            && let Some(dir) = servers::servers_dir()
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        if self.terminal.count() == 0 {
+            self.toggle_terminal_on();
+        } else {
+            self.new_terminal();
+        }
+        if let Some(t) = self.terminal.term() {
+            t.write(format!("{cmd}\r").into_bytes());
+        }
+        // The next look (Alt → c → s, or opening a file) tries again.
+        self.lsp_failed.remove(&kind);
+        self.lsp_install_pending = Some((kind, Instant::now(), Instant::now() + Duration::from_secs(3)));
+        self.show(format!("Installing the {} language server … it starts by itself when it is there", kind.label()));
+    }
+
+    /// Stops the active file's language server (or forgets that it was missing) and starts it again.
+    fn lsp_restart(&mut self) {
+        let Some(kind) = self.editor().lsp_kind() else {
+            self.show(format!("No language server for {}", self.editor().language_name()));
+            return;
+        };
+        if let Some(mut s) = self.servers.remove(&kind) {
+            s.shutdown();
+        }
+        self.lsp_failed.remove(&kind);
+        self.refresh_problems();
+        self.lsp_open_all();
+        if self.servers.contains_key(&kind) {
+            self.show(format!("{} language server restarted", kind.label()));
+        }
+    }
+
+    /// After settings.toml changed the servers: all of them start again.
+    fn restart_all_servers(&mut self) {
+        for (_, mut s) in self.servers.drain() {
+            s.shutdown();
+        }
+        self.lsp_failed.clear();
+        self.refresh_problems();
+        self.lsp_open_all();
+    }
+
+    /// While an install runs: look for the server now and then and start it once it is there.
+    fn lsp_install_check(&mut self) {
+        let Some((kind, since, _)) = self.lsp_install_pending else { return };
+        if since.elapsed() > Duration::from_secs(600) || self.servers.contains_key(&kind) {
+            self.lsp_install_pending = None;
+            return;
+        }
+        self.lsp_install_pending = Some((kind, since, Instant::now() + Duration::from_secs(3)));
+        let root = self.active_root().unwrap_or_default();
+        if lsp::find_server(kind, &root).is_ok() {
+            self.lsp_install_pending = None;
+            self.lsp_failed.remove(&kind);
+            self.lsp_open_all();
+            if self.servers.contains_key(&kind) {
+                self.show(format!("{} language server installed and started", kind.label()));
             }
         }
     }
@@ -4060,13 +4771,28 @@ impl State {
         }
     }
 
-    fn request_format(&mut self) {
-        if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Formatting needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+    /// Formats the active file: with Prettier / Ruff / Black when installed, else with the
+    /// language server. `then_save`: save once the formatting is in (format on save; quiet when
+    /// nothing can format the file).
+    fn request_format(&mut self, then_save: bool) {
+        let ed = &self.tabs[self.active];
+        if let Some(path) = ed.doc.path()
+            && self.tools.format(path, ed.doc.text().to_string(), ed.doc.version(), then_save)
+        {
+            return;
+        }
+        let has_server = self.tabs[self.active].lsp_kind().is_some_and(|k| self.servers.contains_key(&k));
+        if !has_server {
+            if !then_save {
+                let lang = self.editor().language_name();
+                self.show(format!("Nothing formats {lang} files: install its language server (Alt → c → i), Prettier (web) or Ruff/Black (Python)"));
+            }
             return;
         }
         if !self.lsp_ready() {
-            self.show("The language server is still loading the project …");
+            if !then_save {
+                self.show("The language server is still loading the project …");
+            }
             return;
         }
         self.lsp_sync_active();
@@ -4074,6 +4800,9 @@ impl State {
         let spaces = ed.doc.indent_unit != "\t";
         if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
             server.format(path, ed.doc.version(), ed.doc.tab_width, spaces);
+            if then_save {
+                self.format_then_save.insert(path.to_path_buf());
+            }
         }
     }
 
@@ -4166,7 +4895,18 @@ impl State {
                     _ => self.show_locations(locs, "implementation"),
                 },
                 lsp::Event::OrganizeActions(actions) => self.organize_actions(actions),
-                lsp::Event::CodeActions(actions) => self.show_actions("Quick actions (digit or Enter, Esc)", actions),
+                lsp::Event::CodeActions { actions, purpose } => match purpose {
+                    lsp::ActionPurpose::Menu(title) => self.show_actions(&title, actions),
+                    lsp::ActionPurpose::Kind { kind, words, what } => self.run_kind_action(actions, &kind, &words, &what),
+                    lsp::ActionPurpose::Lightbulb { path, line, version } => {
+                        if let Some(i) = self.tab_for(&path)
+                            && self.tabs[i].doc.version() == version
+                        {
+                            self.tabs[i].set_lightbulb((!actions.is_empty()).then_some(line));
+                        }
+                    }
+                },
+                lsp::Event::Rename { edit, new_name, preview } => self.rename_ready(edit, &new_name, preview),
                 lsp::Event::AutoImport { edit, what } => self.apply_auto_import(&edit, &what),
                 lsp::Event::NoAutoImport(path) => {
                     self.auto_import_wait = None;
@@ -4247,6 +4987,9 @@ impl State {
                     for server in self.servers.values_mut() {
                         server.changed(&path, version);
                     }
+                    if self.format_then_save.remove(&path) && n > 0 {
+                        self.save_tab_quietly(i);
+                    }
                     self.show(if n == 0 { "Already formatted".to_string() } else { "Formatted".to_string() });
                 }
             }
@@ -4255,24 +4998,162 @@ impl State {
     }
 
     /// Converts the server's problem list for a file into ranges in its tab.
-    /// All diagnostics of the language servers into the Problems panel.
+    /// All diagnostics of the language servers and linters into the Problems panel.
     fn refresh_problems(&mut self) {
         let mut list = Vec::new();
-        for server in self.servers.values() {
-            for (path, diags) in &server.diagnostics {
-                for d in diags.iter().filter(|d| d.severity <= 2) {
-                    list.push(problems::Problem {
-                        path: path.clone(),
-                        line: d.start["line"].as_u64().unwrap_or(0) as usize,
-                        col: d.start["character"].as_u64().unwrap_or(0) as usize,
-                        severity: d.severity,
-                        message: if d.code.is_empty() { d.message.clone() } else { format!("{}: {}", d.code, d.message) },
-                        from_build: false,
-                    });
-                }
+        let lint = self.tools.lint.iter();
+        for (path, diags) in self.servers.values().flat_map(|s| s.diagnostics.iter()).chain(lint) {
+            for d in diags.iter().filter(|d| d.severity <= 2) {
+                list.push(problems::Problem {
+                    path: path.clone(),
+                    line: d.start["line"].as_u64().unwrap_or(0) as usize,
+                    col: d.start["character"].as_u64().unwrap_or(0) as usize,
+                    severity: d.severity,
+                    message: if d.code.is_empty() { d.message.clone() } else { format!("{}: {}", d.code, d.message) },
+                    from_build: false,
+                });
             }
         }
         self.problems.set_lsp(list);
+    }
+
+    fn tests_wake(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        std::sync::Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::Tests);
+        })
+    }
+
+    /// The folders tests are looked for in.
+    fn test_roots(&self) -> Vec<PathBuf> {
+        if !self.problems.roots.is_empty() {
+            return self.problems.roots.clone();
+        }
+        self.project_root().map(|r| vec![r.to_path_buf()]).unwrap_or_default()
+    }
+
+    fn tests_refresh(&mut self) {
+        let roots = self.test_roots();
+        if roots.is_empty() {
+            self.show("Open a project folder to find its tests");
+            return;
+        }
+        let wake = self.tests_wake();
+        self.tests.refresh(roots, wake);
+        self.window.request_redraw();
+    }
+
+    /// Runs tests: the panel's selection, all, or the failed ones.
+    fn tests_run(&mut self, what: test_panel::KeyRun) {
+        let selection = match what {
+            test_panel::KeyRun::Selection => Some(self.tests.selection_tests()),
+            _ => None,
+        };
+        self.tests_start(what, selection);
+    }
+
+    fn tests_start(&mut self, what: test_panel::KeyRun, selection: Option<Vec<usize>>) {
+        if !self.tests.loaded {
+            // First call: find the tests, then run.
+            self.tests_refresh();
+            self.pending_test_run = Some((what, selection));
+            self.show("Looking for tests …");
+            return;
+        }
+        self.save_all(false);
+        let wake = self.tests_wake();
+        let result = match (what, selection) {
+            (test_panel::KeyRun::All, _) => self.tests.run_all(wake),
+            (test_panel::KeyRun::Failed, _) => self.tests.run_failed(wake),
+            (test_panel::KeyRun::Selection, sel) => self.tests.run(sel.unwrap_or_default(), false, wake),
+        };
+        match result {
+            Ok(msg) => {
+                if !self.panel_open(Panel::Tests) {
+                    self.dock.show(Panel::Tests);
+                }
+                self.problems.clear_output();
+                self.show(msg);
+            }
+            Err(e) => self.show(e),
+        }
+        self.window.request_redraw();
+    }
+
+    /// Alt → r → n: the test the cursor is in; outside a test, all tests of the file.
+    fn run_test_at_cursor(&mut self) {
+        let Some(path) = self.editor().doc.path().map(Path::to_path_buf) else {
+            self.show("Save the file first");
+            return;
+        };
+        if !self.tests.loaded {
+            self.tests_refresh();
+            self.pending_test_run = Some((test_panel::KeyRun::Selection, None));
+            self.show("Looking for tests …");
+            return;
+        }
+        let ed = self.editor();
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let tests = match self.tests.test_at(&path, line) {
+            Some(i) => vec![i],
+            None => self.tests.tests_in(&path),
+        };
+        if tests.is_empty() {
+            self.show("No test here: Alt → r → a runs all tests, Alt → r → e shows them");
+            return;
+        }
+        self.tests_start(test_panel::KeyRun::Selection, Some(tests));
+    }
+
+    fn tests_poll(&mut self) {
+        let up = self.tests.poll();
+        if up.started {
+            self.problems.clear_output();
+        }
+        for l in up.lines {
+            self.problems.push_output(l);
+        }
+        if let Some(summary) = up.finished {
+            let report = self.tests.failure_report();
+            if !report.is_empty() {
+                self.problems.push_output(String::new());
+                for l in report {
+                    self.problems.push_output(l);
+                }
+            }
+            self.show(summary);
+        }
+        // Found the tests after a run was asked for.
+        if self.tests.loaded
+            && let Some((what, selection)) = self.pending_test_run.take()
+        {
+            if what == test_panel::KeyRun::Selection && selection.is_none() {
+                self.run_test_at_cursor();
+            } else {
+                self.tests_start(what, selection);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn apply_test_click(&mut self, action: test_panel::TestAction, run: bool) {
+        if run {
+            self.tests_run(test_panel::KeyRun::Selection);
+        } else {
+            self.apply_test_action(action);
+        }
+        self.window.request_redraw();
+    }
+
+    fn apply_test_action(&mut self, action: test_panel::TestAction) {
+        match action {
+            test_panel::TestAction::None => {}
+            test_panel::TestAction::Close => {
+                self.close_panel(Panel::Tests);
+                self.dock_changed();
+            }
+            test_panel::TestAction::Open(path, line) => self.apply_problem_action(problems::ProblemAction::Open(path, line, 0)),
+        }
     }
 
     /// Enter or a click on a problem: open the file there.
@@ -4301,28 +5182,24 @@ impl State {
 
     /// Build, test or clean in the background (errors go to Problems); run in a terminal.
     fn run_task(&mut self, kind: tasks::TaskKind) {
+        if kind == tasks::TaskKind::Run {
+            self.run_current();
+            return;
+        }
         let Some(root) = self.active_root().or_else(|| self.editor().doc.path().and_then(Path::parent).map(Path::to_path_buf)) else {
             self.show("Open a project folder first.");
             return;
         };
         let Some(tool) = tasks::detect(&root) else {
-            self.show("No project found here (.sln, .csproj, Cargo.toml or package.json).");
+            self.show("No project found here (.sln, .csproj, Cargo.toml, package.json, go.mod, pom.xml, build.gradle or pyproject.toml).");
             return;
         };
-        // Like Visual Studio: save before building.
-        self.save_all(false);
-        if kind == tasks::TaskKind::Run {
-            let Some(line) = tool.terminal_line(kind) else { return };
-            if self.terminal.count() == 0 {
-                self.toggle_terminal_on();
-            } else {
-                self.new_terminal();
-            }
-            if let Some(t) = self.terminal.term() {
-                t.write(format!("{line}\r").into_bytes());
-            }
+        if tool.command(kind).is_none() {
+            self.show(format!("{} is not available for this project", kind.verb()));
             return;
         }
+        // Like Visual Studio: save before building.
+        self.save_all(false);
         let proxy = self.proxy.clone();
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
             let _ = proxy.send_event(UserEvent::Task);
@@ -4339,6 +5216,70 @@ impl State {
             }
         }
         self.window.request_redraw();
+    }
+
+    /// Alt → r → l and ▶ on a web page: shows `page` (else the open HTML file, else the project's
+    /// index.html) through the live preview server, which reloads it on every save.
+    fn live_preview(&mut self, page: Option<PathBuf>) {
+        let is_html = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let page = page
+            .or_else(|| self.editor().doc.path().filter(|p| is_html(p)).map(Path::to_path_buf))
+            .or_else(|| self.project_root().map(|r| r.join("index.html")).filter(|p| p.is_file()));
+        let Some(page) = page else {
+            self.show("Live preview: open an HTML file first");
+            return;
+        };
+        // Serve the project folder when the page is in it (so /css/… links work), else its folder.
+        let root = self
+            .project_root()
+            .filter(|r| page.starts_with(r))
+            .map(Path::to_path_buf)
+            .or_else(|| page.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let url = match self.web_preview.as_ref().and_then(|p| p.url_for(&page)) {
+            Some(url) => url,
+            None => {
+                self.web_preview = None;
+                match preview::Preview::start(&root) {
+                    Ok(p) => {
+                        let url = p.url_for(&page);
+                        self.web_preview = Some(p);
+                        match url {
+                            Some(u) => u,
+                            None => return self.show("Live preview: the page is outside the served folder"),
+                        }
+                    }
+                    Err(e) => return self.show(format!("Live preview does not start: {e}")),
+                }
+            }
+        };
+        let msg = vyre_link::open(&url, &self.window);
+        self.show(format!("Live preview: {url} reloads on every save. {msg}"));
+    }
+
+    /// ▶: runs the project or the open file in a terminal, or opens a web page in the browser.
+    fn run_current(&mut self) {
+        *self.run_cache.borrow_mut() = None;
+        let Some(plan) = self.run_target() else {
+            self.show("Nothing to run here: open a project folder or a file that can run (Python, JavaScript, HTML, Go, Java, C/C++ …).");
+            return;
+        };
+        self.save_all(false);
+        match &plan {
+            tasks::RunPlan::Browser { path, .. } => self.live_preview(Some(path.clone())),
+            tasks::RunPlan::Terminal { .. } => {
+                if self.terminal.count() == 0 {
+                    self.toggle_terminal_on();
+                } else {
+                    self.new_terminal();
+                }
+                let shell = tasks::Shell::of(&self.terminal.shell);
+                let Some(line) = plan.terminal_line(shell) else { return };
+                if let Some(t) = self.terminal.term() {
+                    t.write(format!("{line}\r").into_bytes());
+                }
+            }
+        }
     }
 
     fn task_poll(&mut self) {
@@ -4418,7 +5359,8 @@ impl State {
 
     fn apply_diagnostics(&mut self, path: &Path) {
         self.ask_auto_import(path);
-        let list = self.servers.values().find_map(|s| s.diagnostics.get(path).cloned()).unwrap_or_default();
+        let mut list = self.servers.values().find_map(|s| s.diagnostics.get(path).cloned()).unwrap_or_default();
+        list.extend(self.tools.lint.get(path).cloned().unwrap_or_default());
         if let Some(t) = self.tabs.iter_mut().find(|t| t.doc.path() == Some(path)) {
             let rope = t.doc.text();
             t.diagnostics = list
@@ -4464,6 +5406,12 @@ impl State {
     /// show hover info when the mouse rests. Returns when to wake up next.
     fn lsp_tick(&mut self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
+        if let Some((_, _, next)) = self.lsp_install_pending {
+            if now >= next {
+                self.lsp_install_check();
+            }
+            wake = self.lsp_install_pending.map(|p| p.2);
+        }
         for server in self.servers.values_mut() {
             for path in server.due_syncs(now) {
                 if let Some(t) = self.tabs.iter().find(|t| t.doc.path() == Some(path.as_path())) {
@@ -4473,6 +5421,9 @@ impl State {
             if let Some(t) = server.tick(now) {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
+        }
+        if let Some(t) = self.lightbulb_tick(now) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
         }
         if let Some((since, x, y)) = self.hover_rest {
             let due = since + HOVER_DELAY;
@@ -4520,7 +5471,7 @@ impl State {
     /// F2: asks for the new name of the symbol under the cursor.
     fn start_rename(&mut self) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Rename needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Rename needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -4544,13 +5495,14 @@ impl State {
         }
         let name = rope.slice(start..end).to_string();
         let fs = self.renderer.font_system();
-        let prompt = menu::Prompt::new(fs, self.ui_font, &format!("Rename “{name}” to … (Enter / Esc)"), &name);
+        let prompt = menu::Prompt::new(fs, self.ui_font, &format!("Rename “{name}” to … (Enter, Shift+Enter: preview first, Esc)"), &name);
         self.overlay = Overlay::Rename { prompt, pos: start };
     }
 
     fn rename_key(&mut self, event: &KeyEvent, key: &Key) {
         let mods = self.modifiers;
         let ctrl = mods.control_key() && !mods.alt_key();
+        let preview = mods.shift_key();
         let Overlay::Rename { prompt, pos } = &mut self.overlay else { return };
         match key {
             Key::Named(NamedKey::Escape) => self.overlay = Overlay::None,
@@ -4558,7 +5510,7 @@ impl State {
                 let (name, pos) = (prompt.text.trim().to_string(), *pos);
                 self.overlay = Overlay::None;
                 let valid = !name.is_empty()
-                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '@');
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '@' || c == '$');
                 if !valid {
                     self.show("Invalid name");
                     return;
@@ -4566,7 +5518,7 @@ impl State {
                 self.lsp_sync_active();
                 let ed = &self.tabs[self.active];
                 if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
-                    server.rename(path, ed.doc.text(), pos, &name);
+                    server.rename(path, ed.doc.text(), pos, &name, preview);
                 }
             }
             Key::Named(NamedKey::Backspace) => prompt.backspace(ctrl),
@@ -4609,8 +5561,13 @@ impl State {
 
     /// Strg+.: asks the server what can be done at the cursor or selection.
     fn request_quick_actions(&mut self) {
+        self.request_code_actions(&[], lsp::ActionPurpose::Menu("Quick actions (digit or Enter, Esc)".into()));
+    }
+
+    /// Code actions of some kinds (`only`, empty: all) at the cursor or selection.
+    fn request_code_actions(&mut self, only: &[&str], purpose: lsp::ActionPurpose) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Quick actions need a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Code actions need a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -4628,8 +5585,108 @@ impl State {
             .map(|d| d.raw.clone())
             .collect();
         if let (Some(server), Some(path)) = (server_of(&mut self.servers, ed), ed.doc.path()) {
-            server.code_actions(path, ed.doc.text(), start, end, diagnostics);
+            server.code_actions(path, ed.doc.text(), (start, end), diagnostics, only, purpose);
         }
+    }
+
+    /// A refactoring of one kind (extract function, fix all): run right away when it is the only
+    /// one (or the preferred one), else picked from a list.
+    fn request_kind_action(&mut self, kind: &str, words: &[&str], what: &str) {
+        let purpose = lsp::ActionPurpose::Kind { kind: kind.into(), words: words.iter().map(|w| w.to_string()).collect(), what: what.into() };
+        self.request_code_actions(&[kind], purpose);
+    }
+
+    fn run_kind_action(&mut self, actions: Vec<wyven_lsp::Value>, kind: &str, words: &[String], what: &str) {
+        let fits = lsp::pick_kind_actions(actions, kind, words);
+        match fits.len() {
+            0 => {
+                let hint = if kind.starts_with("refactor") { ": select the code first" } else { "" };
+                self.show(format!("No “{what}” possible here{hint}"));
+            }
+            1 => self.run_action(fits.into_iter().next().unwrap_or_default()),
+            _ => match fits.iter().position(|a| a["isPreferred"].as_bool() == Some(true)) {
+                Some(i) => self.run_action(fits[i].clone()),
+                None => self.show_actions(&format!("{what} (digit or Enter, Esc)"), fits),
+            },
+        }
+    }
+
+    /// The cursor's line, to ask whether it gets a lightbulb.
+    fn bulb_key(&self) -> Option<(PathBuf, u64, usize)> {
+        let ed = self.editor();
+        if self.diff.is_some() || ed.lsp_kind().is_none() || !self.lsp_ready() || !matches!(self.overlay, Overlay::None) {
+            return None;
+        }
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        Some((ed.doc.path()?.to_path_buf(), ed.doc.version(), line))
+    }
+
+    /// After the cursor rested on a line: asks for its quick fixes and refactorings.
+    fn lightbulb_tick(&mut self, now: Instant) -> Option<Instant> {
+        let key = self.bulb_key()?;
+        if self.bulb_asked.as_ref() == Some(&key) {
+            return None;
+        }
+        let since = match &self.bulb_wait {
+            Some((k, since)) if *k == key => *since,
+            _ => {
+                self.bulb_wait = Some((key, now));
+                return Some(now + BULB_DELAY);
+            }
+        };
+        if now < since + BULB_DELAY {
+            return Some(since + BULB_DELAY);
+        }
+        self.bulb_wait = None;
+        self.bulb_asked = Some(key.clone());
+        let (path, version, line) = key;
+        self.request_code_actions(&["quickfix", "refactor"], lsp::ActionPurpose::Lightbulb { path, line, version });
+        None
+    }
+
+    /// The changes of a rename: applied right away, or first listed when they reach other
+    /// files (or Shift+Enter asked for it).
+    fn rename_ready(&mut self, edit: wyven_lsp::Value, new_name: &str, preview: bool) {
+        let what = format!("Renamed to “{new_name}”");
+        let (files, _) = lsp::parse_workspace_edit(&edit);
+        let ops = lsp::file_operations(&edit);
+        let here = self.editor().doc.path().map(|p| p.to_string_lossy().to_lowercase());
+        let elsewhere = !ops.is_empty() || files.iter().any(|(p, _)| Some(p.to_string_lossy().to_lowercase()) != here);
+        if !preview && !elsewhere {
+            self.apply_workspace_edit(&edit, &what);
+            return;
+        }
+        let count: usize = files.iter().map(|(_, e)| e.len()).sum();
+        let apply = wyven_lsp::json!({ "wyven_apply": edit, "what": what });
+        let mut items = vec![(
+            format!("✓ Apply: {count} change{} in {} file{}", if count == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }),
+            apply.clone(),
+        )];
+        for op in &ops {
+            let label = match op {
+                lsp::FileOp::Create(p) => format!("+ new file {}", file_name(p)),
+                lsp::FileOp::Rename(a, b) => format!("→ file {} becomes {}", file_name(a), file_name(b)),
+            };
+            items.push((label, apply.clone()));
+        }
+        'files: for (path, edits) in &files {
+            let text = match self.tab_for(path) {
+                Some(i) => self.tabs[i].doc.text().to_string(),
+                None => std::fs::read_to_string(path).unwrap_or_default(),
+            };
+            for (start, _, _) in edits {
+                if items.len() > 300 {
+                    items.push(("…".into(), apply.clone()));
+                    break 'files;
+                }
+                let line = start["line"].as_u64().unwrap_or(0) as usize;
+                let code = text.lines().nth(line).unwrap_or("").trim();
+                items.push((format!("{}:{}   {code}", file_name(path), line + 1), apply.clone()));
+            }
+        }
+        let fs = self.renderer.font_system();
+        let title = format!("Rename to “{new_name}”: Enter applies all, Esc cancels");
+        self.overlay = Overlay::Menu(menu::Menu::new(fs, self.ui_font, &title, items));
     }
 
     fn show_actions(&mut self, title: &str, actions: Vec<wyven_lsp::Value>) {
@@ -4648,19 +5705,32 @@ impl State {
     /// Runs a picked quick action: nested ones open a sub-list, others are resolved and applied.
     fn run_action(&mut self, action: wyven_lsp::Value) {
         self.overlay = Overlay::None;
-        let nested = action["data"]["NestedCodeActions"].as_array().cloned().unwrap_or_default();
-        if !nested.is_empty() {
-            let title = action["title"].as_str().unwrap_or("").to_string();
-            self.show_actions(&title, nested);
+        // A previewed rename.
+        if let Some(edit) = action.get("wyven_apply") {
+            let what = action["what"].as_str().unwrap_or("Applied").to_string();
+            self.apply_workspace_edit(edit, &what);
             return;
         }
-        if action["edit"].is_object() && action.get("data").is_none() {
-            let what = action["title"].as_str().unwrap_or("Quick action").to_string();
-            self.apply_workspace_edit(&action["edit"], &what);
-            return;
-        }
-        if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
-            server.resolve_action(action);
+        let title = action["title"].as_str().unwrap_or("Quick action").to_string();
+        match lsp::action_step(&action) {
+            lsp::ActionStep::Nested(list) => self.show_actions(&title, list),
+            lsp::ActionStep::Apply(edit, command) => {
+                self.apply_workspace_edit(&edit, &title);
+                if let (Some(command), Some(server)) = (command, server_of(&mut self.servers, &self.tabs[self.active])) {
+                    server.execute_command(&command);
+                }
+            }
+            lsp::ActionStep::Execute(command) => {
+                // The server does the work and sends the changes back.
+                if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
+                    server.execute_command(&command);
+                }
+            }
+            lsp::ActionStep::Resolve => {
+                if let Some(server) = server_of(&mut self.servers, &self.tabs[self.active]) {
+                    server.resolve_action(action);
+                }
+            }
         }
     }
 
@@ -4715,6 +5785,29 @@ impl State {
     /// not open are opened in background tabs and stay unsaved, so everything can be reviewed
     /// and undone.
     fn apply_workspace_edit(&mut self, edit: &wyven_lsp::Value, what: &str) {
+        for op in lsp::file_operations(edit) {
+            let done = match &op {
+                lsp::FileOp::Create(p) if p.exists() => Ok(()),
+                lsp::FileOp::Create(p) => p
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::write(p, ""))
+                    .map_err(|e| e.to_string()),
+                lsp::FileOp::Rename(from, to) if from.parent() == to.parent() => {
+                    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.rename_on_disk(from, &name).map(|_| ())
+                }
+                lsp::FileOp::Rename(from, to) => to
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::rename(from, to))
+                    .map_err(|e| e.to_string()),
+            };
+            if let Err(e) = done {
+                self.show(format!("{what}: {e}"));
+                return;
+            }
+        }
         let (per_file, mut skipped) = lsp::parse_workspace_edit(edit);
         let (mut files, mut count, mut others) = (0, 0, 0);
         for (path, edits) in per_file {
@@ -5178,6 +6271,11 @@ impl State {
             return;
         }
         let font_changed = new.font != self.settings.font || new.ui != self.settings.ui;
+        if new.lsp != self.settings.lsp {
+            servers::configure(&new.lsp);
+            // Other servers: start them again with the new settings.
+            self.restart_all_servers();
+        }
         let new_theme = new.theme != self.settings.theme;
         self.settings = new;
         if new_theme {
@@ -5734,7 +6832,7 @@ impl State {
                     self.after_files_changed();
                     self.git.refresh_status();
                 }
-                R::Discarded(Err(e)) => self.show(format!("Discard failed: {e}")),
+                R::Discarded(Err(e)) => self.warn(format!("Discard failed: {e}")),
                 R::Status(Ok(status)) => {
                     // Changed files show in git colors in the explorer.
                     if let (Some(repo), Some(ex)) = (self.git.repo.clone(), &mut self.explorer) {
@@ -5763,6 +6861,34 @@ impl State {
                 R::Committed(Err(e)) | R::Synced(Err(e)) | R::Switched(Err(e)) | R::Branches(Err(e)) => {
                     self.show(e);
                     self.git.refresh_status();
+                }
+                R::Merged(Ok(msg)) | R::Aborted(Ok(msg)) => {
+                    let conflicts = msg.contains("conflicts");
+                    self.show(if conflicts { format!("{msg}: open a file and choose per conflict (Alt → g → k jumps to the next)") } else { msg });
+                    self.git.refresh_status();
+                    self.reload_changed_files();
+                    self.load_git_heads();
+                    if conflicts {
+                        self.show_git_panel();
+                    }
+                }
+                R::Merged(Err(e)) | R::Aborted(Err(e)) => {
+                    self.show(e);
+                    self.git.refresh_status();
+                    self.reload_changed_files();
+                }
+                R::Branches(Ok(list)) if self.branch_merge => {
+                    let current = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
+                    let items: Vec<(String, wyven_lsp::Value)> =
+                        list.into_iter().filter(|b| *b != current).map(|b| (b.clone(), wyven_lsp::Value::String(b))).collect();
+                    if items.is_empty() {
+                        self.branch_merge = false;
+                        self.show("No other branch to merge");
+                    } else {
+                        let fs = self.renderer.font_system();
+                        let title = format!("Merge which branch into “{current}”? (digit or Enter, Esc)");
+                        self.overlay = Overlay::Branches(menu::Menu::new(fs, self.ui_font, &title, items));
+                    }
                 }
                 R::Branches(Ok(list)) => {
                     let current = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
@@ -5801,6 +6927,39 @@ impl State {
 
     fn git_command(&mut self, cmd: leader::GitCmd) {
         use leader::GitCmd as G;
+        // Conflicts in the open file: no repository needed.
+        let how = match cmd {
+            G::AcceptCurrent => Some(merge::Resolution::Current),
+            G::AcceptIncoming => Some(merge::Resolution::Incoming),
+            G::AcceptBoth => Some(merge::Resolution::Both),
+            _ => None,
+        };
+        if let Some(how) = how {
+            self.accept_conflict_at_cursor(how);
+            return;
+        }
+        if let G::AcceptAllCurrent | G::AcceptAllIncoming = cmd {
+            let how = if cmd == G::AcceptAllCurrent { merge::Resolution::Current } else { merge::Resolution::Incoming };
+            let n = self.editor_mut().resolve_all_conflicts(how);
+            if n == 0 {
+                self.show("No merge conflicts in this file");
+            } else {
+                self.lsp_after_edit();
+                self.show(format!("{n} conflict{} resolved: save, then commit (Alt → g → c)", if n == 1 { "" } else { "s" }));
+            }
+            return;
+        }
+        if let G::NextConflict | G::PrevConflict = cmd {
+            let back = cmd == G::PrevConflict;
+            match self.editor_mut().next_conflict(back) {
+                Some(i) => {
+                    let n = self.editor().conflicts().len();
+                    self.show(format!("Conflict {} of {n}: Alt → g → 1 current, 2 incoming, 3 both (or click above it)", i + 1));
+                }
+                None => self.show("No merge conflicts in this file"),
+            }
+            return;
+        }
         if self.git.repo.is_none() {
             let msg = if self.explorer.is_none() {
                 "No folder open: Alt → p → o opens one."
@@ -5813,14 +6972,15 @@ impl State {
             }
         }
         let busy = self.git.busy.clone();
-        if let (Some(b), G::Commit | G::Sync | G::Branch | G::NewBranch) = (&busy, cmd) {
+        if let (Some(b), G::Commit | G::Sync | G::Branch | G::NewBranch | G::Merge | G::Abort) = (&busy, cmd) {
             self.show(format!("Git is busy: {b}"));
             return;
         }
         match cmd {
             G::Panel => self.show_git_panel(),
             G::Commit => {
-                if self.git.message.trim().is_empty() {
+                // A merge or rebase can finish with git's own message.
+                if self.git.message.trim().is_empty() && self.git.conflicts().1.is_none() {
                     self.show_git_panel();
                     self.show("Type a commit message, then Ctrl+Enter");
                 } else {
@@ -5828,7 +6988,32 @@ impl State {
                 }
             }
             G::Sync => self.git.sync(),
-            G::Branch => self.git.branches(),
+            G::Branch => {
+                self.branch_merge = false;
+                self.git.branches();
+            }
+            G::Merge => {
+                if let (_, Some(op)) = self.git.conflicts() {
+                    self.show(format!("A {} is in progress: finish it (Alt → g → c) or abort it (Alt → g → x) first", op.label().to_lowercase()));
+                    return;
+                }
+                self.branch_merge = true;
+                self.git.branches();
+            }
+            G::Abort => {
+                let Some(op) = self.git.conflicts().1 else {
+                    self.show("No merge or rebase in progress");
+                    return;
+                };
+                if self.abort_armed.is_some_and(|t| t.elapsed().as_secs() < 5) {
+                    self.abort_armed = None;
+                    self.git.abort();
+                } else {
+                    self.abort_armed = Some(Instant::now());
+                    self.show(format!("Abort the {}? Everything goes back to before it, resolved conflicts too. Press Alt → g → x again to abort.", op.label().to_lowercase()));
+                }
+            }
+            G::AcceptCurrent | G::AcceptIncoming | G::AcceptBoth | G::AcceptAllCurrent | G::AcceptAllIncoming | G::NextConflict | G::PrevConflict => {}
             G::NewBranch => self.start_new_branch(),
             G::Diff => match self.editor().doc.path().map(Path::to_path_buf) {
                 Some(p) => self.open_diff(&p),
@@ -5847,6 +7032,34 @@ impl State {
                 self.git.blame(&path, line, x, y);
             }
         }
+    }
+
+    /// Alt → g → 1/2/3: the conflict the cursor is in (or the next one below it).
+    fn accept_conflict_at_cursor(&mut self, how: merge::Resolution) {
+        let ed = self.editor_mut();
+        ed.sync_conflicts();
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let conflicts = ed.conflicts();
+        let i = conflicts.iter().position(|c| line >= c.start && line <= c.end).or_else(|| conflicts.iter().position(|c| c.start > line));
+        match i {
+            Some(i) => self.resolve_conflict(i, how),
+            None => self.show("No merge conflict at the cursor"),
+        }
+    }
+
+    fn resolve_conflict(&mut self, i: usize, how: merge::Resolution) {
+        if !self.editor_mut().resolve_conflict(i, how) {
+            return;
+        }
+        self.lsp_after_edit();
+        let left = self.editor().conflicts().len();
+        if left > 0 {
+            self.show(format!("{left} conflict{} left in this file (Alt → g → k: next)", if left == 1 { "" } else { "s" }));
+        } else {
+            let hint = if self.git.conflicts().1.is_some() { ": save, then commit (Alt → g → c)" } else { "" };
+            self.show(format!("All conflicts in this file resolved{hint}"));
+        }
+        self.window.request_redraw();
     }
 
     fn show_git_panel(&mut self) {
@@ -6045,6 +7258,7 @@ impl State {
         let picked = match key {
             Key::Named(NamedKey::Escape) => {
                 self.overlay = Overlay::None;
+                self.branch_merge = false;
                 return;
             }
             Key::Named(NamedKey::ArrowUp) => {
@@ -6061,6 +7275,13 @@ impl State {
         };
         let Some(picked) = picked else { return };
         self.overlay = Overlay::None;
+        if std::mem::take(&mut self.branch_merge) {
+            if let Some(branch) = picked.as_str() {
+                self.save_all(false);
+                self.git.merge(branch.to_string());
+            }
+            return;
+        }
         match picked.as_str() {
             Some(branch) => {
                 if self.git.status.as_ref().is_some_and(|s| s.branch == branch) {
@@ -6255,8 +7476,18 @@ impl State {
                 let head = sel.primary().head;
                 let start = ed.word_start();
                 let word = ed.doc.text().slice(start..head).to_string();
-                let Some(sn) = snippets::find(ed.language_name(), &word, &self.user_snippets) else { return false };
-                self.insert_snippet(start, head, &sn.body);
+                if let Some(sn) = snippets::find(ed.language_name(), &word, &self.user_snippets) {
+                    self.insert_snippet(start, head, &sn.body);
+                    return true;
+                }
+                // Emmet: `ul>li*3`, `.card`, `m10` …
+                let ext = ed.doc.path().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let Some(mode) = emmet::mode_for(ed.language_name(), &ext) else { return false };
+                let rope = ed.doc.text();
+                let line_start = rope.line_to_char(rope.char_to_line(head));
+                let line_before = rope.slice(line_start..head).to_string();
+                let Some((offset, body)) = emmet::expansion(mode, &line_before) else { return false };
+                self.insert_snippet(line_start + offset, head, &body);
                 true
             }
             Key::Named(NamedKey::Escape) if self.git_peek.is_some() => {
@@ -6505,7 +7736,7 @@ impl State {
                 if t.breakpoints().is_empty() {
                     all.remove(p);
                 } else {
-                    all.insert(p.to_path_buf(), t.breakpoints().to_vec());
+                    all.insert(p.to_path_buf(), t.breakpoint_specs());
                 }
             }
         }
@@ -6519,9 +7750,74 @@ impl State {
             return;
         };
         ed.toggle_breakpoint(line);
-        let lines = ed.breakpoints().to_vec();
-        self.debugger.set_breakpoints(&path, &lines);
+        let bps = ed.breakpoint_specs();
+        self.debugger.set_breakpoints(&path, &bps);
         self.window.request_redraw();
+    }
+
+    /// Alt → d → c / l: asks for the condition or log message of the breakpoint on the
+    /// cursor's line (made if there is none).
+    fn start_breakpoint_edit(&mut self, log: bool) {
+        let ed = self.editor();
+        if ed.doc.path().is_none() {
+            self.show("Save the file first to set breakpoints.");
+            return;
+        }
+        let line = ed.doc.text().char_to_line(ed.doc.selection().primary().head);
+        let bp = ed.breakpoint_at(line).unwrap_or_else(|| debug::Bp::at(line));
+        let (title, text) = if log {
+            (format!("Logpoint on line {}: message, {{expression}} is filled in (empty: plain breakpoint; Enter, Esc)", line + 1), bp.log.unwrap_or_default())
+        } else {
+            (format!("Stop on line {} only when … (e.g. i == 5; empty: always; Enter, Esc)", line + 1), bp.condition.unwrap_or_default())
+        };
+        let fs = self.renderer.font_system();
+        let prompt = menu::Prompt::new(fs, self.ui_font, &title, &text);
+        self.overlay = Overlay::BreakpointEdit { prompt, line, log };
+    }
+
+    fn breakpoint_edit_key(&mut self, event: &KeyEvent, key: &Key) {
+        let mods = self.modifiers;
+        let ctrl = mods.control_key() && !mods.alt_key();
+        let Overlay::BreakpointEdit { prompt, line, log } = &mut self.overlay else { return };
+        match key {
+            Key::Named(NamedKey::Escape) => self.overlay = Overlay::None,
+            Key::Named(NamedKey::Enter) => {
+                let (text, line, log) = (prompt.text.trim().to_string(), *line, *log);
+                self.overlay = Overlay::None;
+                let ed = &mut self.tabs[self.active];
+                let Some(path) = ed.doc.path().map(Path::to_path_buf) else { return };
+                let mut bp = ed.breakpoint_at(line).unwrap_or_else(|| debug::Bp::at(line));
+                let value = (!text.is_empty()).then_some(text);
+                if log {
+                    bp.log = value;
+                } else {
+                    bp.condition = value;
+                }
+                let what = match (&bp.condition, &bp.log) {
+                    (_, Some(_)) => "Logpoint set: its message goes to Problems → Output (Alt → r → o)",
+                    (Some(_), None) => "Conditional breakpoint set",
+                    _ => "Breakpoint set",
+                };
+                ed.set_breakpoint(bp);
+                let bps = ed.breakpoint_specs();
+                self.debugger.set_breakpoints(&path, &bps);
+                self.show(what);
+            }
+            Key::Named(NamedKey::Backspace) => prompt.backspace(ctrl),
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::End | NamedKey::Home) => prompt.keep(),
+            Key::Character(c) if ctrl && c.as_str() == "v" => {
+                if let Some(t) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
+                    && let Overlay::BreakpointEdit { prompt, .. } = &mut self.overlay
+                {
+                    prompt.type_text(t.lines().next().unwrap_or("").trim());
+                }
+            }
+            _ => {
+                if let Some(t) = Keymap::text(event, mods) {
+                    prompt.type_text(&t);
+                }
+            }
+        }
     }
 
     fn show_debug_panel(&mut self, focus: bool) {
@@ -6569,6 +7865,9 @@ impl State {
                 let prompt = menu::Prompt::new(fs, self.ui_font, "Watch expression (Enter adds, Esc)", &prefill);
                 self.overlay = Overlay::Watch(prompt);
             }
+            D::InstallAdapter => self.install_debugger(),
+            D::ConditionalBreakpoint => self.start_breakpoint_edit(false),
+            D::Logpoint => self.start_breakpoint_edit(true),
             D::Attach => {
                 if self.debugger.active() {
                     self.show("A debug session is already running (Shift+F5 stops it).");
@@ -6590,9 +7889,53 @@ impl State {
         }
     }
 
-    /// F5 when nothing runs: picks the project, saves open files and starts the build.
+    /// Alt → d → i: debugpy with pip in a terminal, js-debug downloaded in the background.
+    fn install_debugger(&mut self) {
+        let path = self.editor().doc.path().map(Path::to_path_buf);
+        match path.as_deref().and_then(debug_adapters::ScriptKind::for_path) {
+            Some(debug_adapters::ScriptKind::Python) => {
+                let dir = path.as_deref().and_then(Path::parent).unwrap_or(Path::new(".")).to_path_buf();
+                let python = tasks::python_exe(&dir);
+                let shell = tasks::Shell::of(&self.terminal.shell);
+                let program = if shell == tasks::Shell::PowerShell && python.contains(['\\', '/']) { format!("& '{python}'") } else { python };
+                if self.terminal.count() == 0 {
+                    self.toggle_terminal_on();
+                } else {
+                    self.new_terminal();
+                }
+                if let Some(t) = self.terminal.term() {
+                    t.write(format!("{program} -m pip install debugpy\r").into_bytes());
+                }
+                self.show("Installing debugpy … then F5 debugs Python files");
+            }
+            Some(kind) => {
+                self.debugger.install(kind);
+                let how = if kind == debug_adapters::ScriptKind::Go { "with go install" } else { "from GitHub" };
+                self.show(format!("Installing the {} debugger ({}) {how} …", kind.label(), kind.adapter_name()));
+            }
+            None => self.show("Open a Python, JavaScript, Rust, C/C++ or Go file first (the .NET debugger is netcoredbg, see the guide)"),
+        }
+    }
+
+    /// F5 when nothing runs: a Python or JavaScript file runs under its debugger; otherwise
+    /// picks the .NET project, saves open files and starts the build.
     fn start_debugging(&mut self, run_only: bool) {
         let active_path = self.editor().doc.path().map(Path::to_path_buf);
+        if let Some(file) = active_path.clone()
+            && let Some(kind) = debug_adapters::ScriptKind::for_path(&file)
+        {
+            if run_only {
+                // Ctrl+F5: just run it, like ▶.
+                self.run_current();
+                return;
+            }
+            self.save_all(false);
+            let bps = self.all_breakpoints();
+            self.debugger.start_script(kind, file, bps);
+            self.show(format!("Starting the {} debugger …", kind.label()));
+            self.show_debug_panel(false);
+            return;
+        }
         let Some(root) = self
             .active_root()
             .or_else(|| active_path.as_deref().and_then(Path::parent).map(Path::to_path_buf))
@@ -6738,10 +8081,10 @@ impl State {
                 if let Some(i) = self.tab_for(&path) {
                     let t = &mut self.tabs[i];
                     t.toggle_breakpoint(line);
-                    let lines = t.breakpoints().to_vec();
-                    self.debugger.set_breakpoints(&path, &lines);
+                    let bps = t.breakpoint_specs();
+                    self.debugger.set_breakpoints(&path, &bps);
                 } else if let Some(lines) = self.breakpoint_store.get_mut(&path) {
-                    lines.retain(|&l| l != line);
+                    lines.retain(|b| b.line != line);
                     let lines = lines.clone();
                     if lines.is_empty() {
                         self.breakpoint_store.remove(&path);
@@ -6781,6 +8124,11 @@ impl State {
                     self.tooltip = Some(completion::Tooltip::new(fs, self.ui_font, &self.family, &self.theme, &text, x, y));
                 }
                 debug::DebugAction::Ended => {}
+                debug::DebugAction::Output(text) => {
+                    for line in text.lines() {
+                        self.problems.push_output(line.to_string());
+                    }
+                }
             }
         }
         self.window.request_redraw();
@@ -6939,6 +8287,8 @@ impl State {
                 }
             }
             ResetLayout => self.reset_layout(),
+            LspInstall => self.lsp_install(),
+            LspRestart => self.lsp_restart(),
             PickColor => match self.editor().color_at_cursor() {
                 Some((s, e, c)) => {
                     let (x, y) = self.cursor_screen();
@@ -6951,6 +8301,7 @@ impl State {
             FocusOtherHalf => self.focus_other_half(),
             CloseSplit => self.close_split(),
             ToggleZen => self.toggle_zen(),
+            ToggleCompact => self.toggle_compact(),
             ToggleWordWrap => self.toggle_word_wrap(),
             OpenFolder => self.pick_folder(),
             ExplorerOp(op) => self.start_explorer_op(op),
@@ -7055,7 +8406,20 @@ impl State {
                 if self.tasks.running.is_some() {
                     self.tasks.stop();
                     self.show("Task stopped");
+                } else if self.tests.stop() {
+                    self.show("Tests stopped");
+                } else if self.web_preview.take().is_some() {
+                    self.show("Live preview stopped");
                 }
+            }
+            LivePreview => self.live_preview(None),
+            TestExplorer => self.activate_panel(Panel::Tests),
+            RunAllTests => self.tests_run(test_panel::KeyRun::All),
+            RunFailedTests => self.tests_run(test_panel::KeyRun::Failed),
+            RunTestAtCursor => self.run_test_at_cursor(),
+            StopPreview => {
+                let was = self.web_preview.take().is_some();
+                self.show(if was { "Live preview stopped" } else { "No live preview is running" });
             }
             ShowProblems => {
                 self.problems.view = problems::View::Problems;
@@ -7182,7 +8546,7 @@ impl State {
     fn request_organize(&mut self, step: u8) {
         self.organize_step = None;
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Organizing usings needs a language server (C#, TypeScript).");
+            self.show("Organizing imports needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -7190,6 +8554,13 @@ impl State {
             return;
         }
         self.lsp_sync_active();
+        let ed = &self.tabs[self.active];
+        if let (Some(kind), Some(path)) = (ed.lsp_kind(), ed.doc.path())
+            && let Some(command) = lsp::organize_imports_command(kind, path)
+        {
+            self.run_action(command);
+            return;
+        }
         let ed = &self.tabs[self.active];
         let rope = ed.doc.text();
         let range = if ed.lsp_kind() == Some(lsp::ServerKind::CSharp) {
@@ -7233,7 +8604,7 @@ impl State {
 
     fn request_references(&mut self, pos: usize) {
         if self.tabs[self.active].lsp_kind().is_none() {
-            self.show("Find references needs a language server (C#, TypeScript, HTML, CSS, JSON).");
+            self.show("Find references needs a language server for this language (Alt → c → i installs one).");
             return;
         }
         if !self.lsp_ready() {
@@ -7515,7 +8886,7 @@ impl State {
             }
             Command::Format => {
                 follow_cursor = false;
-                self.request_format();
+                self.request_format(false);
             }
             Command::Find { replace } => {
                 follow_cursor = false;
@@ -7547,6 +8918,26 @@ impl State {
                 follow_cursor = false;
                 self.request_quick_actions();
             }
+            Command::Refactor => {
+                follow_cursor = false;
+                self.request_code_actions(&["refactor"], lsp::ActionPurpose::Menu("Refactor (digit or Enter, Esc)".into()));
+            }
+            Command::SourceAction => {
+                follow_cursor = false;
+                self.request_code_actions(&["source"], lsp::ActionPurpose::Menu("Source action (digit or Enter, Esc)".into()));
+            }
+            Command::ExtractFunction => {
+                follow_cursor = false;
+                self.request_kind_action("refactor.extract", &["function", "method"], "Extract function");
+            }
+            Command::ExtractVariable => {
+                follow_cursor = false;
+                self.request_kind_action("refactor.extract", &["variable", "constant", "local"], "Extract variable");
+            }
+            Command::FixAll => {
+                follow_cursor = false;
+                self.request_kind_action("source.fixAll", &[], "Fix all");
+            }
             Command::AiNow => {}
             Command::NextProblem => {
                 follow_cursor = false;
@@ -7570,8 +8961,8 @@ impl State {
         if self.debugger.active() && self.editor().breakpoints() != bps_before.as_slice()
             && let Some(path) = self.editor().doc.path().map(Path::to_path_buf)
         {
-            let lines = self.editor().breakpoints().to_vec();
-            self.debugger.set_breakpoints(&path, &lines);
+            let bps = self.editor().breakpoint_specs();
+            self.debugger.set_breakpoints(&path, &bps);
         }
         self.lsp_after_edit();
         if !keeps_completion {
@@ -7814,6 +9205,9 @@ impl State {
             self.ai_toggle();
             return;
         }
+        // Compact mode: over the floated-in side bar only it takes clicks, not what is under it.
+        let in_peek = self.in_peek(x);
+        let side = |p: Panel| self.dock.side_of(p) == Some(dock::Side::Left);
         if button == MouseButton::Left
             && let Some(item) = self.activity.hit(x, y)
         {
@@ -7821,30 +9215,31 @@ impl State {
             return;
         }
         if button == MouseButton::Left {
-            if let Some(i) = self.splitter_at(x, y) {
+            if !in_peek && let Some(i) = self.splitter_at(x, y) {
                 let pos = if self.layout.splitters[i].dir == dock::Dir::Row { x } else { y };
                 self.resizing = Some((i, pos));
                 return;
             }
             match self.dock_bar.hit(x, y) {
-                Some(dock::HeaderHit::Tab(tab)) => {
+                Some(dock::HeaderHit::Tab(tab)) if !in_peek || side(tab.panel) => {
                     self.panel_drag = Some(PanelDrag { what: Dragged::Panel(tab.panel), from: (x, y), at: (x, y), moved: false, targets: Vec::new(), target: None });
                     self.activate_panel(tab.panel);
                     return;
                 }
-                Some(dock::HeaderHit::Button(_, panel, button)) => {
+                Some(dock::HeaderHit::Button(_, panel, button)) if !in_peek || side(panel) => {
                     self.header_button(panel, button);
                     return;
                 }
-                None => {}
+                _ => {}
             }
         }
         let inside = |r: Option<Rect>| r.is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
-        if inside(self.layout.tabs2) || inside(self.layout.editor2) {
+        if !in_peek && (inside(self.layout.tabs2) || inside(self.layout.editor2)) {
             // The other half: it gets the focus, then the click works as usual.
             self.focus_other_half();
         }
         if button == MouseButton::Left
+            && !in_peek
             && let Some(r) = self.run_button()
             && x >= r.x
             && x < r.x + r.w
@@ -7855,7 +9250,7 @@ impl State {
             return;
         }
         let t = self.layout.tabs;
-        if y >= t.y && y < t.y + t.h && x >= t.x && x < t.x + t.w {
+        if !in_peek && y >= t.y && y < t.y + t.h && x >= t.x && x < t.x + t.w {
             if let Some(i) = self.tab_spans.iter().position(|&(a, b)| x >= a && x < b) {
                 let (cx0, cx1) = tab_close_span(self.tab_spans[i], self.ui_font.cell_w);
                 match button {
@@ -7874,7 +9269,7 @@ impl State {
             return;
         }
 
-        if self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
+        if !in_peek && self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
             self.focus = Focus::Terminal;
             if let Some((i, close)) = self.terminal.list_hit(x, y) {
                 match (button, close) {
@@ -7933,6 +9328,14 @@ impl State {
             }
             return;
         }
+        if self.panel_shown(Panel::Tests) && self.tests.contains(x, y) {
+            self.focus = Focus::Tests;
+            if button == MouseButton::Left {
+                let (action, run) = self.tests.click(x, y);
+                self.apply_test_click(action, run);
+            }
+            return;
+        }
         if self.panel_shown(Panel::Debug) && self.debugger.contains(x, y) {
             self.focus = Focus::Debug;
             if button == MouseButton::Left {
@@ -7976,7 +9379,14 @@ impl State {
                 if button == MouseButton::Left
                     && let Some(i) = ex.row_at(y)
                         && let Some(path) = ex.activate(i) {
-                            self.open_path(&path);
+                            // One click opens a preview tab, a double click keeps the file open.
+                            let now = Instant::now();
+                            let double = self
+                                .explorer_click
+                                .as_ref()
+                                .is_some_and(|(t, p)| now.duration_since(*t) < DOUBLE_CLICK && *p == path);
+                            self.explorer_click = Some((now, path.clone()));
+                            self.open_preview(&path, !double);
                         }
                 return;
             }
@@ -8001,6 +9411,13 @@ impl State {
             return;
         }
         if button != MouseButton::Left || !self.editor().contains(x, y) {
+            return;
+        }
+        if self.diff.is_none()
+            && let Some((i, how)) = self.editor().conflict_action_at(x, y)
+        {
+            self.focus = Focus::Editor;
+            self.resolve_conflict(i, how);
             return;
         }
         if self.diff.is_none()
@@ -8030,6 +9447,13 @@ impl State {
         {
             self.open_git_peek(line);
             self.focus = Focus::Editor;
+            return;
+        }
+        if self.diff.is_none()
+            && self.editor().lightbulb_at(x, y).is_some()
+        {
+            self.focus = Focus::Editor;
+            self.request_quick_actions();
             return;
         }
         if self.diff.is_none()
@@ -8068,11 +9492,51 @@ impl State {
         }
     }
 
+    /// The mouse is over the active editor's text and nothing else catches the wheel there.
+    fn over_plain_editor(&self) -> bool {
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let e = self.layout.editor;
+        matches!(self.overlay, Overlay::None)
+            && !self.in_peek(x)
+            && self.diff.is_none()
+            && !self.editor().settings_page
+            && self.preview.as_ref().is_none_or(|p| !p.contains(x, y))
+            && x >= e.x
+            && x < e.x + e.w
+            && y >= e.y
+            && y < e.y + e.h
+    }
+
     fn wheel(&mut self, delta: MouseScrollDelta) {
+        // Over the editor the wheel scrolls by pixels: a touchpad's small steps (fractions of a
+        // wheel notch) move the text smoothly, a notch still moves exactly three lines.
+        if !self.modifiers.shift_key() && self.over_plain_editor() {
+            let lh = self.font.line_h;
+            let (px, py) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => (x * 3.0 * self.font.cell_w, y * 3.0 * lh),
+                MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+            };
+            // Whole wheel notches glide (about 100 ms); a touchpad's small steps follow at once.
+            let notch = matches!(delta, MouseScrollDelta::LineDelta(_, y) if y.abs() >= 1.0);
+            if notch && self.settings.ui.animations {
+                if self.wheel_left == 0.0 {
+                    self.wheel_last = Instant::now();
+                }
+                self.wheel_left -= py;
+                self.editor_mut().scroll_x_by(-px);
+            } else {
+                self.wheel_left = 0.0;
+                let ed = self.editor_mut();
+                ed.scroll_pixels(-py);
+                ed.scroll_x_by(-px);
+            }
+            self.window.request_redraw();
+            return;
+        }
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (x * 3.0, y * 3.0),
             MouseScrollDelta::PixelDelta(p) => {
-                // Touchpads send small pixel steps: collect them into whole lines, else each
+                // Elsewhere small pixel steps are collected into whole lines, else each
                 // step would round to 0 and nothing would scroll.
                 let lh = self.font.line_h as f64;
                 self.wheel_rest.0 += (p.x / lh) as f32;
@@ -8089,7 +9553,7 @@ impl State {
             self.window.request_redraw();
             return;
         }
-        if self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
+        if !self.in_peek(x) && self.panel_shown(Panel::Terminal) && self.terminal.contains(x, y) {
             let (row, col) = self.terminal.cell_at(x, y);
             if let Some(t) = self.terminal.term() {
                 t.scroll_at(dy.round() as i32, row, col);
@@ -8110,6 +9574,11 @@ impl State {
         }
         if self.panel_shown(Panel::Problems) && self.problems.contains(x, y) {
             self.problems.scroll_by(-dy.round() as isize);
+            self.window.request_redraw();
+            return;
+        }
+        if self.panel_shown(Panel::Tests) && self.tests.contains(x, y) {
+            self.tests.scroll_by(-dy.round() as isize);
             self.window.request_redraw();
             return;
         }
@@ -8185,38 +9654,40 @@ impl State {
 
     fn update_tab_bar(&mut self) {
         let cw = self.ui_font.cell_w;
-        let (spans, tab_spans) = tab_bar_spans(&self.tabs, self.active, self.layout.tabs.x, cw, &self.theme);
-        self.tab_spans = tab_spans;
-        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let lead = ui_spaces(2.0, cw, self.ui_space_w);
+        let trail = ui_spaces(TAB_CLOSE_CELLS as f32, cw, self.ui_space_w);
+        let (spans, ranges) = tab_bar_labels(&self.tabs, self.active, &self.theme, &lead, &trail);
+        let attrs = Attrs::new().family(Family::Name(&self.ui_family));
         let extra = chrome::size_key(self.layout.tabs.x, self.ui_font.size);
         if let (Some(sp), Some(t2)) = (&mut self.split, self.layout.tabs2) {
-            let (labels, spans2) = tab_bar_spans(&sp.tabs, sp.active, t2.x, cw, &self.theme);
-            sp.tab_spans = spans2;
+            let (labels, ranges2) = tab_bar_labels(&sp.tabs, sp.active, &self.theme, &lead, &trail);
             // Only shaped again when the labels changed.
-            let key = chrome::spans_key(labels.iter().map(|(t, c)| (t.as_str(), *c)), extra ^ 1);
+            let key = chrome::spans_key(labels.iter().map(|(t, c, _)| (t.as_str(), *c)), extra ^ 1);
             if key != self.tab_bar_keys.1 {
             self.tab_bar_keys.1 = key;
             sp.tab_bar.set_rich_text(
-                labels.iter().map(|(t, c)| (t.as_str(), attrs.clone().color(c.to_glyphon()))),
+                labels.iter().map(|(t, c, it)| (t.as_str(), tab_attrs(&attrs, *c, *it))),
                 &attrs,
                 Shaping::Advanced,
                 None,
             );
             sp.tab_bar.shape_until_scroll(self.renderer.font_system(), false);
+            sp.tab_spans = glyph_spans(&sp.tab_bar, &ranges2, t2.x);
             }
         }
-        let key = chrome::spans_key(spans.iter().map(|(t, c)| (t.as_str(), *c)), extra);
+        let key = chrome::spans_key(spans.iter().map(|(t, c, _)| (t.as_str(), *c)), extra);
         if key == self.tab_bar_keys.0 {
             return;
         }
         self.tab_bar_keys.0 = key;
         self.tab_bar.set_rich_text(
-            spans.iter().map(|(t, c)| (t.as_str(), attrs.clone().color(c.to_glyphon()))),
+            spans.iter().map(|(t, c, it)| (t.as_str(), tab_attrs(&attrs, *c, *it))),
             &attrs,
             Shaping::Advanced,
             None,
         );
         self.tab_bar.shape_until_scroll(self.renderer.font_system(), false);
+        self.tab_spans = glyph_spans(&self.tab_bar, &ranges, self.layout.tabs.x);
     }
 
     fn update_status(&mut self) {
@@ -8263,8 +9734,16 @@ impl State {
         // The right side in parts; problems, language and line breaks can be clicked.
         let mut right = String::new();
         let mut parts = Vec::new();
+        // The two keys that reach everything, visible and clickable.
+        for (item, label) in [(StatusItem::Search, "Search Ctrl+Q"), (StatusItem::Commands, "Commands Alt")] {
+            let at = right.len();
+            right.push_str(label);
+            parts.push((item, at..right.len()));
+            right.push_str("  ·  ");
+        }
         if !problems.is_empty() {
-            parts.push((StatusItem::Problems, 0..problems.trim_end_matches("  ·  ").len()));
+            let at = right.len();
+            parts.push((StatusItem::Problems, at..at + problems.trim_end_matches("  ·  ").len()));
             right.push_str(&problems);
         }
         let at = right.len();
@@ -8284,7 +9763,7 @@ impl State {
         }
         let pos_len = left.find("   ").unwrap_or(left.len());
         let left_parts = if self.diff.is_none() && left.starts_with("Ln ") { vec![(StatusItem::GotoLine, 0..pos_len)] } else { Vec::new() };
-        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let attrs = Attrs::new().family(Family::Name(&self.ui_family));
         let ai_label = self.ai.label();
         let fs = self.renderer.font_system();
         // Shaped only when a text changed (most frames change nothing here).
@@ -8338,12 +9817,33 @@ impl State {
     }
 
     fn redraw(&mut self) {
+        // Compact mode: a side panel that got the focus from the keyboard floats in (first,
+        // so the panels are laid out for it before they prepare their text).
+        self.update_peek();
+        self.step_animations();
         // The peek belongs to one tab and one version of its text.
         if self.git_peek.as_ref().is_some_and(|p| p.tab != self.active || self.tabs.get(p.tab).map(|t| t.doc.version()) != Some(p.version)) {
             self.git_peek = None;
         }
         self.redraw_floats();
         self.sync_split_twins();
+        // Only the editor half with the keyboard focus shows a caret.
+        let typing_here = self.focus == Focus::Editor;
+        // An edited preview tab stays open.
+        for t in self.tabs.iter_mut().filter(|t| t.preview && t.doc.is_dirty()) {
+            t.preview = false;
+        }
+        let active = self.active;
+        if let Some(t) = self.tabs.get_mut(active) {
+            t.focused = typing_here;
+            t.minimap_hidden = false;
+        }
+        if let Some(sp) = &mut self.split
+            && let Some(t) = sp.tabs.get_mut(sp.active)
+        {
+            t.focused = false;
+            t.minimap_hidden = true;
+        }
         if !self.terminal_started && self.panel_shown(Panel::Terminal) {
             self.start_terminal();
         }
@@ -8369,7 +9869,7 @@ impl State {
         }
         match &mut self.overlay {
             Overlay::Menu(m) => m.prepare(self.renderer.font_system(), &self.theme, &self.family),
-            Overlay::Rename { prompt, .. } | Overlay::NewBranch(prompt) => {
+            Overlay::Rename { prompt, .. } | Overlay::NewBranch(prompt) | Overlay::BreakpointEdit { prompt, .. } => {
                 prompt.prepare(self.renderer.font_system(), &self.theme, &self.family)
             }
             Overlay::Branches(m)
@@ -8399,6 +9899,10 @@ impl State {
         if self.panel_shown(Panel::Problems) {
             let focused = self.focus == Focus::Problems;
             self.problems.prepare(self.renderer.font_system(), &self.theme, focused);
+        }
+        if self.panel_shown(Panel::Tests) {
+            let focused = self.focus == Focus::Tests;
+            self.tests.prepare(self.renderer.font_system(), &self.theme, focused);
         }
         // The error count on the Problems icon.
         let (errors, warnings) = self.problems.counts();
@@ -8453,6 +9957,8 @@ impl State {
 
         // Which panels show (before the panels hand out their text for this frame).
         let shown = Panel::ALL.map(|p| self.panel_shown(p));
+        // Panels of the floated-in side bar draw above the code (compact mode).
+        let floating = Panel::ALL.map(|p| self.layout.peek.is_some() && self.dock.side_of(p) == Some(dock::Side::Left));
         let focused_panel = self.focused_panel();
         // A new file or folder name typed in the explorer: room for it there.
         let new_entry_dir = match &self.overlay {
@@ -8476,6 +9982,10 @@ impl State {
         let theme = &self.theme;
         let scale = self.renderer.scale_factor();
         let l = self.layout.clone();
+        // How far the animations are (1 = in place).
+        let pop = 1.0 - self.anim_progress(self.anim_overlay, ANIM_POPUP_MS);
+        let peek_left = 1.0 - self.anim_progress(self.anim_peek, ANIM_PEEK_MS);
+        let alert_left = 1.0 - self.anim_progress(self.alert.since(), ANIM_POPUP_MS);
         let mut under = Vec::with_capacity(64);
         if self.zen {
             let (w, h) = self.renderer.size();
@@ -8488,14 +9998,14 @@ impl State {
         let mut cards: Vec<RoundRect> = Vec::new();
         let mut masks: Vec<RoundRect> = Vec::new();
         let mut overlay_cards: Vec<RoundRect> = Vec::new();
+        let mut float_cards: Vec<RoundRect> = Vec::new();
+        let mut float: Vec<Quad> = Vec::new();
+        let mut float_text: Vec<TextBlock<'_>> = Vec::new();
         let mut git_peek_rects: Option<(Rect, Rect, Rect)> = None;
         // The cards everything sits on, rounded; the focused one gets a colored edge.
         if !self.zen {
             let rad = l.radius;
-            let focus_color = match focused_panel {
-                Some(p) => chrome::panel_color(p, theme.dark),
-                None => theme.accent,
-            };
+            let focus_color = theme.accent;
             let focused_card = match focused_panel {
                 Some(p) => self.pane_rect(p),
                 None => Some(l.editor_card),
@@ -8505,38 +10015,68 @@ impl State {
                 all.push((c, theme.background));
             }
             for b in &l.panes {
+                if floating[b.active.index()] {
+                    // Floated in: a card with a shadow above the code.
+                    let r = b.rect;
+                    let shadow = Rgba(0, 0, 0, if theme.dark { 0x99 } else { 0x40 });
+                    float_cards.push(RoundRect::shadow(r.x, r.y, r.w, r.h, shadow, rad, (16.0 * scale).round()));
+                    float_cards.push(RoundRect::new(r.x, r.y, r.w, r.h, theme.panel_bg, rad));
+                    let edge = if focused_card == Some(r) { focus_color.with_alpha(0x70) } else { theme.divider };
+                    float_cards.push(RoundRect::outline(r.x, r.y, r.w, r.h, edge, rad, scale.round().max(1.0)));
+                    continue;
+                }
                 all.push((b.rect, theme.panel_bg));
             }
             for (r, color) in all {
                 cards.push(RoundRect::new(r.x, r.y, r.w, r.h, color, rad));
                 masks.push(RoundRect::corner_mask(r.x, r.y, r.w, r.h, theme.frame, rad));
                 if focused_card == Some(r) {
-                    let edge = (1.5 * scale).max(1.0);
-                    masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, focus_color.with_alpha(0xB0), rad, edge));
+                    // Quiet: a thin line in the accent; the caret and the tab show where typing goes.
+                    let edge = scale.round().max(1.0);
+                    masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, focus_color.with_alpha(0x70), rad, edge));
                 } else {
                     masks.push(RoundRect::outline(r.x, r.y, r.w, r.h, theme.divider, rad, scale.round().max(1.0)));
                 }
             }
             let shown_panels: Vec<Panel> = Panel::ALL.into_iter().filter(|p| self.panel_open(*p)).collect();
-            self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut cards, &mut text);
+            if l.peek.is_some() {
+                let a = l.activity;
+                float_cards.push(RoundRect::new(a.x, a.y, a.w + rad, a.h, theme.frame, 0.0));
+                self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut float_cards, &mut float_text);
+            } else if l.activity.w > 0.0 {
+                self.activity.draw(theme, scale, &shown_panels, focused_panel, &mut cards, &mut text);
+            }
         }
 
         if shown[1] {
-            self.search.draw(theme, self.focus == Focus::Search, &mut under, &mut text);
+            let (u, t) = if floating[1] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.search.draw(theme, self.focus == Focus::Search, u, t);
         }
         if shown[2] {
-            self.git.draw(theme, self.focus == Focus::Git, &mut under, &mut text);
+            let (u, t) = if floating[2] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.git.draw(theme, self.focus == Focus::Git, u, t);
         }
         if shown[3] {
-            self.debugger.draw(theme, self.focus == Focus::Debug, &mut under, &mut text);
+            let (u, t) = if floating[3] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.debugger.draw(theme, self.focus == Focus::Debug, u, t);
         }
         if shown[5] {
-            self.problems.draw(theme, self.focus == Focus::Problems, &mut under, &mut text);
+            let (u, t) = if floating[5] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.problems.draw(theme, self.focus == Focus::Problems, u, t);
+        }
+        if shown[6] {
+            let (u, t) = if floating[6] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            self.tests.draw(theme, self.focus == Focus::Tests, u, t);
         }
         if let (Some(ex), true) = (&self.explorer, shown[0]) {
-            ex.draw(theme, self.focus == Focus::Explorer, &mut under, &mut text);
+            let (u, t) = if floating[0] { (&mut float, &mut float_text) } else { (&mut under, &mut text) };
+            ex.draw(theme, self.focus == Focus::Explorer, u, t);
         }
-        self.dock_bar.draw(theme, scale, &strips, focused_panel, &mut under, &mut cards, &mut text);
+        let floats_strip = |s: &dock::Strip| floating[s.active.index()];
+        self.dock_bar.draw(theme, scale, &strips, focused_panel, |s| !floats_strip(s), &mut under, &mut cards, &mut text);
+        if l.peek.is_some() {
+            self.dock_bar.draw(theme, scale, &strips, focused_panel, floats_strip, &mut float, &mut float_cards, &mut float_text);
+        }
 
         // Tab bar: the active tab lifted, a colored line under it, × on the active and the
         // hovered tab (● for unsaved changes).
@@ -8764,6 +10304,7 @@ impl State {
                     }
                 }
                 Overlay::NewBranch(prompt)
+                | Overlay::BreakpointEdit { prompt, .. }
                 | Overlay::Watch(prompt)
                 | Overlay::ApiKey(prompt)
                 | Overlay::RenameTerminal(prompt, _)
@@ -8864,7 +10405,19 @@ impl State {
             let top = l.tabs.y + l.tabs.h * 0.5;
             self.palette.draw(theme, self.ui_font, s.w, top, scale, &mut overlay, &mut overlay_text);
         }
+        let lift = alert_left * 16.0 * scale;
+        self.alert.draw(theme, self.ui_font, s.w, s.y, scale, lift, &mut overlay_cards, &mut overlay_text);
 
+        // Animations: a popup that just opened glides the last few pixels down into place, the
+        // compact side bar slides in from the left edge.
+        if pop > 0.0 {
+            shift_layer(&mut overlay_cards, &mut overlay, &mut overlay_text, 0.0, -(pop * 6.0 * scale).round());
+        }
+        if let Some(r) = l.peek {
+            if peek_left > 0.0 {
+                shift_layer(&mut float_cards, &mut float, &mut float_text, -(peek_left * r.w).round(), 0.0);
+            }
+        }
         let scene = Scene {
             background: if self.zen { theme.background } else { theme.frame },
             cards: &cards,
@@ -8875,6 +10428,9 @@ impl State {
             overlay_cards: &overlay_cards,
             overlay: &overlay,
             overlay_text: &overlay_text,
+            float_cards: &float_cards,
+            float: &float,
+            float_text: &float_text,
         };
         let drawn = self.renderer.draw(&scene);
         if let (Some((card, revert, close)), Some(p)) = (git_peek_rects, &mut self.git_peek) {

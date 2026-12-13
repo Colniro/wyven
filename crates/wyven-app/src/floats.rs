@@ -215,6 +215,7 @@ impl State {
             Panel::Git => Focus::Git,
             Panel::Debug => Focus::Debug,
             Panel::Problems => Focus::Problems,
+            Panel::Tests => Focus::Tests,
             Panel::Terminal => Focus::Terminal,
         };
     }
@@ -273,6 +274,10 @@ impl State {
                 let action = self.problems.click(y);
                 self.apply_problem_action(action);
             }
+            Panel::Tests if self.tests.contains(x, y) && left => {
+                let (action, run) = self.tests.click(x, y);
+                self.apply_test_click(action, run);
+            }
             Panel::Debug if self.debugger.contains(x, y) && left => {
                 let action = self.debugger.click(y);
                 self.apply_debug_panel_action(action);
@@ -316,6 +321,7 @@ impl State {
             Panel::Git => self.git.scroll_by(step),
             Panel::Debug => self.debugger.scroll_by(step),
             Panel::Problems => self.problems.scroll_by(step),
+            Panel::Tests => self.tests.scroll_by(step),
             Panel::Explorer => {
                 if let Some(ex) = &mut self.explorer {
                     ex.scroll_by(step);
@@ -369,6 +375,10 @@ impl State {
                 self.problems.set_area(c);
                 self.problems.prepare(self.renderer.font_system(), &self.theme, focused);
             }
+            Panel::Tests => {
+                self.tests.set_area(c);
+                self.tests.prepare(self.renderer.font_system(), &self.theme, focused);
+            }
         }
         let theme = &self.theme;
         let scale = self.renderer.scale_factor();
@@ -388,8 +398,9 @@ impl State {
             Panel::Debug => self.debugger.draw(theme, focused, &mut under, &mut text),
             Panel::Terminal => self.terminal.draw(theme, focused, scale, &mut under, &mut over, &mut text),
             Panel::Problems => self.problems.draw(theme, focused, &mut under, &mut text),
+            Panel::Tests => self.tests.draw(theme, focused, &mut under, &mut text),
         }
-        self.floats[wi].bar.draw(theme, scale, std::slice::from_ref(&strip), focused_panel, &mut under, &mut cards, &mut text);
+        self.floats[wi].bar.draw(theme, scale, std::slice::from_ref(&strip), focused_panel, |_| true, &mut under, &mut cards, &mut text);
         // A colored line at the top: the panel's color, bright while it has the focus.
         let color = crate::chrome::panel_color(active, theme.dark);
         over.push(Quad { x: 0.0, y: 0.0, w: rect.w, h: (2.0 * scale).round(), color: if focused { color } else { color.with_alpha(0x60) } });
@@ -403,6 +414,9 @@ impl State {
             overlay_cards: &[],
             overlay: &[],
             overlay_text: &[],
+            float_cards: &[],
+            float: &[],
+            float_text: &[],
         };
         if !self.renderer.draw_window(id, &scene) {
             self.floats[wi].window.request_redraw();

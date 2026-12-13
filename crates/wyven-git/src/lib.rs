@@ -40,9 +40,31 @@ impl ChangeKind {
     }
 }
 
+/// A git operation that stopped half way (usually at conflicts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl Operation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Operation::Merge => "Merge",
+            Operation::Rebase => "Rebase",
+            Operation::CherryPick => "Cherry-pick",
+            Operation::Revert => "Revert",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub branch: String,
+    /// A merge, rebase … that waits for its conflicts to be resolved.
+    pub operation: Option<Operation>,
     /// Commits not yet pushed / not yet pulled (only with an upstream branch).
     pub ahead: usize,
     pub behind: usize,
@@ -63,10 +85,17 @@ pub struct BlameLine {
 
 pub struct Repo {
     root: PathBuf,
+    /// The `.git` folder (where git notes a merge or rebase in progress).
+    git_dir: Option<PathBuf>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    git_with(dir, args, &[])
+}
+
+fn git_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::io::Result<Output> {
     let mut cmd = Command::new("git");
+    cmd.envs(env.iter().copied());
     cmd.args(args)
         .current_dir(dir)
         // Never wait for a password on a terminal we do not have; the credential manager
@@ -82,7 +111,12 @@ fn git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git(dir, args).map_err(|e| format!("git cannot be started: {e}"))?;
+    run_with(dir, args, &[])
+}
+
+/// Like `run`, with extra environment variables.
+fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+    let out = git_with(dir, args, env).map_err(|e| format!("git cannot be started: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -99,7 +133,65 @@ impl Repo {
         let root = PathBuf::from(out.trim());
         // git prints forward slashes; normalize for comparisons on Windows.
         let root = std::fs::canonicalize(&root).map(|p| strip_unc(&p)).unwrap_or(root);
-        Some(Self { root })
+        let git_dir = run(&root, &["rev-parse", "--absolute-git-dir"]).ok().map(|d| PathBuf::from(d.trim()));
+        Some(Self { root, git_dir })
+    }
+
+    /// The merge, rebase … in progress.
+    pub fn operation(&self) -> Option<Operation> {
+        let d = self.git_dir.as_ref()?;
+        if d.join("MERGE_HEAD").is_file() {
+            Some(Operation::Merge)
+        } else if d.join("rebase-merge").is_dir() || d.join("rebase-apply").is_dir() {
+            Some(Operation::Rebase)
+        } else if d.join("CHERRY_PICK_HEAD").is_file() {
+            Some(Operation::CherryPick)
+        } else if d.join("REVERT_HEAD").is_file() {
+            Some(Operation::Revert)
+        } else {
+            None
+        }
+    }
+
+    /// Files that still have conflict markers (of those git reports as conflicted).
+    fn unresolved(&self, status: &Status) -> Vec<String> {
+        status
+            .changes
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Conflict)
+            .filter(|c| std::fs::read_to_string(self.root.join(&c.path)).is_ok_and(|t| has_markers(&t)))
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
+    /// Merges `branch` into the current branch. Conflicts are not an error: the message says
+    /// how many files have them.
+    pub fn merge(&self, branch: &str) -> Result<String, String> {
+        match run(&self.root, &["merge", "--no-edit", branch]) {
+            Ok(_) => Ok(format!("Merged “{branch}”")),
+            Err(e) => {
+                let st = self.status()?;
+                let n = st.changes.iter().filter(|c| c.kind == ChangeKind::Conflict).count();
+                if st.operation == Some(Operation::Merge) && n > 0 {
+                    Ok(format!("Merge of “{branch}”: {n} file{} with conflicts", if n == 1 { "" } else { "s" }))
+                } else {
+                    Err(format!("Merge failed: {e}"))
+                }
+            }
+        }
+    }
+
+    /// Stops the merge, rebase … in progress and goes back to before it.
+    pub fn abort(&self) -> Result<String, String> {
+        let op = self.operation().ok_or("No merge or rebase in progress")?;
+        let cmd = match op {
+            Operation::Merge => "merge",
+            Operation::Rebase => "rebase",
+            Operation::CherryPick => "cherry-pick",
+            Operation::Revert => "revert",
+        };
+        run(&self.root, &[cmd, "--abort"])?;
+        Ok(format!("{} aborted", op.label()))
     }
 
     pub fn root(&self) -> &Path {
@@ -120,7 +212,9 @@ impl Repo {
 
     pub fn status(&self) -> Result<Status, String> {
         let out = run(&self.root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])?;
-        Ok(parse_status(&out))
+        let mut st = parse_status(&out);
+        st.operation = self.operation();
+        Ok(st)
     }
 
     /// The file's content in the last commit (`None` for new files).
@@ -133,6 +227,32 @@ impl Repo {
 
     /// Commits all changes (including new files) with `message`.
     pub fn commit_all(&self, message: &str) -> Result<String, String> {
+        let status = self.status()?;
+        let left = self.unresolved(&status);
+        if !left.is_empty() {
+            let n = left.len();
+            return Err(format!("{n} file{} still {} conflicts: {}", if n == 1 { "" } else { "s" }, if n == 1 { "has" } else { "have" }, left.join(", ")));
+        }
+        match status.operation {
+            // A merge (cherry-pick, revert) ends with a commit; git has its message ready.
+            Some(Operation::Merge | Operation::CherryPick | Operation::Revert) if message.trim().is_empty() => {
+                run(&self.root, &["add", "-A"])?;
+                run(&self.root, &["commit", "-q", "--no-edit"])?;
+                let hash = run(&self.root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+                return Ok(hash.trim().to_string());
+            }
+            // A rebase goes on with the next commit (keeping each commit's message).
+            Some(Operation::Rebase) => {
+                run(&self.root, &["add", "-A"])?;
+                return match run_with(&self.root, &["rebase", "--continue"], &[("GIT_EDITOR", "true")]) {
+                    Ok(_) if self.operation().is_none() => Ok("rebase finished".into()),
+                    Ok(_) => Ok("rebase stopped at the next conflicts".into()),
+                    Err(e) if self.operation().is_some() => Ok(format!("rebase stopped again: {e}")),
+                    Err(e) => Err(format!("Rebase failed: {e}")),
+                };
+            }
+            _ => {}
+        }
         if message.trim().is_empty() {
             return Err("Commit message is missing".into());
         }
@@ -253,8 +373,24 @@ pub fn parse_status(out: &str) -> Status {
             st.changes.push(Change { path: path.to_string(), kind: ChangeKind::Untracked });
         }
     }
-    st.changes.sort_by_key(|c| c.path.to_lowercase());
+    // Conflicts first: they need attention.
+    st.changes.sort_by_key(|c| (c.kind != ChangeKind::Conflict, c.path.to_lowercase()));
     st
+}
+
+/// Whether a text still has a conflict block (`<<<<<<<` … `=======` … `>>>>>>>`).
+pub fn has_markers(text: &str) -> bool {
+    let mut stage = 0;
+    for line in text.lines() {
+        let is = |m: &str| line.strip_prefix(m).is_some_and(|r| r.is_empty() || r.starts_with(' '));
+        stage = match stage {
+            _ if is("<<<<<<<") => 1,
+            1 if line.trim_end() == "=======" => 2,
+            2 if is(">>>>>>>") => return true,
+            s => s,
+        };
+    }
+    false
 }
 
 fn kind_from_xy(xy: &str) -> ChangeKind {
@@ -441,6 +577,69 @@ mod tests {
         assert_eq!((st.branch.as_str(), st.ahead, st.behind, st.has_upstream), ("main", 2, 1, true));
         let kinds: Vec<(&str, char)> = st.changes.iter().map(|c| (c.path.as_str(), c.kind.letter())).collect();
         assert_eq!(kinds, vec![("neu.cs", 'A'), ("neuer Name.cs", 'R'), ("notizen.txt", 'U'), ("src/Program.cs", 'M')]);
+    }
+
+    #[test]
+    fn conflicts_come_first_and_markers_are_found() {
+        let out = "# branch.head main\0\
+                   1 .M N... 100644 100644 100644 aaa bbb a.cs\0\
+                   u UU N... 100644 100644 100644 100644 a b c z.cs\0";
+        let st = parse_status(out);
+        assert_eq!(st.changes[0].path, "z.cs");
+        assert_eq!(st.changes[0].kind, ChangeKind::Conflict);
+        assert!(has_markers("x\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> f\n"));
+        assert!(!has_markers("x\n=======\n>>>>>>> f\n"));
+    }
+
+    /// A real merge with a conflict, resolved and committed:
+    /// `cargo test -p wyven-git -- --ignored real_merge`
+    #[test]
+    #[ignore = "runs git"]
+    fn real_merge_conflict_round_trip() {
+        let dir = std::env::temp_dir().join(format!("wyven-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| run(&dir, args).unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.email", "test@example.invalid"]);
+        g(&["config", "user.name", "Test"]);
+        g(&["config", "core.autocrlf", "false"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "start"]);
+        g(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(dir.join("a.txt"), "one\nTWO from feature\nthree\n").unwrap();
+        g(&["commit", "-q", "-am", "feature"]);
+        g(&["switch", "-q", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo on main\nthree\n").unwrap();
+        g(&["commit", "-q", "-am", "main"]);
+
+        let repo = Repo::open(&dir).unwrap();
+        let msg = repo.merge("feature").unwrap();
+        assert!(msg.contains("1 file with conflicts"), "{msg}");
+        let st = repo.status().unwrap();
+        assert_eq!(st.operation, Some(Operation::Merge));
+        assert_eq!(st.changes[0].kind, ChangeKind::Conflict);
+        let text = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(has_markers(&text), "{text}");
+        // Not while markers are left.
+        assert!(repo.commit_all("").unwrap_err().contains("still has conflicts"));
+        // Resolved (both sides), then committed with git's merge message.
+        std::fs::write(dir.join("a.txt"), "one\ntwo on main\nTWO from feature\nthree\n").unwrap();
+        repo.commit_all("").unwrap();
+        assert_eq!(repo.status().unwrap().operation, None);
+        assert!(g(&["log", "-1", "--format=%s"]).contains("Merge branch 'feature'"));
+
+        // Abort: back to before the merge.
+        g(&["switch", "-q", "-c", "other", "HEAD~1"]);
+        std::fs::write(dir.join("a.txt"), "one\nother\nthree\n").unwrap();
+        g(&["commit", "-q", "-am", "other"]);
+        repo.merge("main").unwrap();
+        assert_eq!(repo.operation(), Some(Operation::Merge));
+        assert_eq!(repo.abort().unwrap(), "Merge aborted");
+        assert_eq!(repo.operation(), None);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nother\nthree\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

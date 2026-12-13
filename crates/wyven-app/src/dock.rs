@@ -25,10 +25,11 @@ pub enum Panel {
     Debug,
     Terminal,
     Problems,
+    Tests,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 6] = [Panel::Explorer, Panel::Search, Panel::Git, Panel::Debug, Panel::Terminal, Panel::Problems];
+    pub const ALL: [Panel; 7] = [Panel::Explorer, Panel::Search, Panel::Git, Panel::Debug, Panel::Terminal, Panel::Problems, Panel::Tests];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl Panel {
             Panel::Debug => "DEBUG",
             Panel::Terminal => "TERMINAL",
             Panel::Problems => "PROBLEMS",
+            Panel::Tests => "TESTS",
         }
     }
 
@@ -50,10 +52,11 @@ impl Panel {
             Panel::Debug => "Debug",
             Panel::Terminal => "Terminal",
             Panel::Problems => "Problems",
+            Panel::Tests => "Tests",
         }
     }
 
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
     }
 }
@@ -812,6 +815,8 @@ pub enum HeaderButton {
     TerminalProfiles,
     /// Problems panel: list ↔ task output.
     ToggleOutput,
+    /// Tests panel: runs all tests.
+    RunTests,
     /// Closes the pane.
     Close,
 }
@@ -827,6 +832,7 @@ impl HeaderButton {
             HeaderButton::NewTerminal => ICON_ADD,
             HeaderButton::TerminalProfiles => ICON_CHEVRON_DOWN,
             HeaderButton::ToggleOutput => ICON_OUTPUT,
+            HeaderButton::RunTests => ICON_PLAY,
             HeaderButton::Close => ICON_CLOSE,
         }
     }
@@ -840,6 +846,7 @@ impl HeaderButton {
             HeaderButton::NewTerminal => "New Terminal",
             HeaderButton::TerminalProfiles => "New Terminal With …",
             HeaderButton::ToggleOutput => "Problems / Task Output (Tab)",
+            HeaderButton::RunTests => "Run All Tests (a)",
             HeaderButton::Close => "Close",
         }
     }
@@ -864,7 +871,7 @@ pub struct Strip {
 /// Draws the headers of the panes and knows where tabs and buttons are.
 pub struct DockBar {
     labels: Vec<Buffer>,
-    widths: [f32; 6],
+    widths: [f32; Panel::ALL.len()],
     icons: Vec<(HeaderButton, Buffer)>,
     pub spans: Vec<TabSpan>,
     pub buttons: Vec<(usize, Panel, HeaderButton, Rect)>,
@@ -879,7 +886,7 @@ impl DockBar {
         let icon_family = crate::chrome::icon_family(fs);
         let mut bar = Self {
             labels: Vec::new(),
-            widths: [0.0; 6],
+            widths: [0.0; Panel::ALL.len()],
             icons: Vec::new(),
             spans: Vec::new(),
             buttons: Vec::new(),
@@ -920,6 +927,7 @@ impl DockBar {
             HeaderButton::NewTerminal,
             HeaderButton::TerminalProfiles,
             HeaderButton::ToggleOutput,
+            HeaderButton::RunTests,
             HeaderButton::Close,
         ]
             .into_iter()
@@ -933,6 +941,7 @@ impl DockBar {
             Panel::Git => vec![HeaderButton::Refresh],
             Panel::Terminal => vec![HeaderButton::NewTerminal, HeaderButton::TerminalProfiles],
             Panel::Problems => vec![HeaderButton::ToggleOutput],
+            Panel::Tests => vec![HeaderButton::RunTests, HeaderButton::Refresh],
             _ => Vec::new(),
         };
         list.push(HeaderButton::Close);
@@ -994,20 +1003,21 @@ impl DockBar {
         scale: f32,
         strips: &[Strip],
         focused: Option<Panel>,
+        pick: impl Fn(&Strip) -> bool,
         under: &mut Vec<Quad>,
         cards: &mut Vec<wyven_render::RoundRect>,
         text: &mut Vec<TextBlock<'a>>,
     ) {
         let h = strip_h(self.ui);
         let pad = self.ui.cell_w * 1.2;
-        for s in strips {
+        for s in strips.iter().filter(|s| pick(s)) {
             let r = s.rect;
             under.push(Quad { x: r.x, y: r.y, w: r.w, h, color: theme.panel_bg });
             under.push(Quad { x: r.x + pad * 0.5, y: r.y + h - 1.0, w: r.w - pad, h: 1.0, color: theme.divider });
         }
         let accent_h = (2.0 * scale).round();
         for t in &self.spans {
-            let Some(s) = strips.get(t.pane) else { continue };
+            let Some(s) = strips.get(t.pane).filter(|s| pick(s)) else { continue };
             let r = s.rect;
             let is_active = s.active == t.panel;
             if t.x0 >= r.x + r.w {
@@ -1036,6 +1046,9 @@ impl DockBar {
         }
         let size = (self.ui.size * 1.05).round();
         for (pane, _, b, r) in &self.buttons {
+            if !strips.get(*pane).is_some_and(&pick) {
+                continue;
+            }
             let Some((_, buf)) = self.icons.iter().find(|(k, _)| k == b) else { continue };
             let hover = self.hover == Some((*pane, *b));
             if hover {

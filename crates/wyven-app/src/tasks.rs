@@ -48,15 +48,61 @@ impl TaskKind {
 pub enum ToolKind {
     Dotnet,
     Cargo,
+    /// package.json: npm, or pnpm / yarn / bun when their lock file is there.
     Npm,
+    Go,
+    Python,
+    Maven,
+    Gradle,
 }
 
 /// The build tool of a project and the file or folder it works on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub kind: ToolKind,
-    /// The .sln/.csproj file, or the folder with Cargo.toml / package.json.
+    /// The .sln/.csproj file, or the project folder.
     pub target: PathBuf,
+}
+
+/// The scripts of a package.json.
+fn npm_scripts(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    v["scripts"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// The package manager of a Node project, by its lock file.
+fn node_pm(dir: &Path) -> &'static str {
+    if dir.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if dir.join("yarn.lock").is_file() {
+        "yarn"
+    } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+/// The Python of a project: its virtual environment if it has one.
+pub fn python_exe(dir: &Path) -> String {
+    for venv in [".venv", "venv", "env"] {
+        let exe = if cfg!(windows) { dir.join(venv).join("Scripts").join("python.exe") } else { dir.join(venv).join("bin").join("python") };
+        if exe.is_file() {
+            return exe.to_string_lossy().into_owned();
+        }
+    }
+    if cfg!(windows) { "python".into() } else { "python3".into() }
+}
+
+/// The start file of a Python project.
+fn python_entry(dir: &Path) -> Option<&'static str> {
+    ["main.py", "app.py", "manage.py", "run.py", "__main__.py"].into_iter().find(|f| dir.join(f).is_file())
+}
+
+/// Windows needs the `.cmd` shim to start npm-style tools without a shell.
+fn shim(program: &str) -> String {
+    if cfg!(windows) { format!("{program}.cmd") } else { program.to_string() }
 }
 
 impl Tool {
@@ -68,47 +114,93 @@ impl Tool {
     /// Program and arguments for a task (`None`: the tool has no such task).
     pub fn command(&self, task: TaskKind) -> Option<(String, Vec<String>)> {
         let t = self.target.to_string_lossy().into_owned();
-        let args: Vec<&str> = match (self.kind, task) {
-            (ToolKind::Dotnet, TaskKind::Build) => vec!["build", &t, "-nologo"],
-            (ToolKind::Dotnet, TaskKind::Test) => vec!["test", &t, "-nologo"],
-            (ToolKind::Dotnet, TaskKind::Clean) => vec!["clean", &t, "-nologo"],
-            (ToolKind::Dotnet, TaskKind::Run) => {
-                if t.ends_with(".sln") {
-                    vec!["run"]
-                } else {
-                    vec!["run", "--project", &t]
-                }
-            }
-            (ToolKind::Cargo, TaskKind::Build) => vec!["build", "--message-format=short"],
-            (ToolKind::Cargo, TaskKind::Test) => vec!["test", "--message-format=short"],
-            (ToolKind::Cargo, TaskKind::Run) => vec!["run"],
-            (ToolKind::Cargo, TaskKind::Clean) => vec!["clean"],
-            (ToolKind::Npm, TaskKind::Build) => vec!["run", "build"],
-            (ToolKind::Npm, TaskKind::Test) => vec!["test"],
-            (ToolKind::Npm, TaskKind::Run) => vec!["start"],
-            (ToolKind::Npm, TaskKind::Clean) => return None,
-        };
-        let program = match self.kind {
-            ToolKind::Dotnet => "dotnet",
-            ToolKind::Cargo => "cargo",
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let (program, args) = match self.kind {
+            ToolKind::Dotnet => (
+                "dotnet".to_string(),
+                match task {
+                    TaskKind::Build => v(&["build", &t, "-nologo"]),
+                    TaskKind::Test => v(&["test", &t, "-nologo"]),
+                    TaskKind::Clean => v(&["clean", &t, "-nologo"]),
+                    TaskKind::Run if t.ends_with(".sln") || t.ends_with(".slnx") => v(&["run"]),
+                    TaskKind::Run => v(&["run", "--project", &t]),
+                },
+            ),
+            ToolKind::Cargo => (
+                "cargo".to_string(),
+                match task {
+                    TaskKind::Build => v(&["build", "--message-format=short"]),
+                    TaskKind::Test => v(&["test", "--message-format=short"]),
+                    TaskKind::Run => v(&["run"]),
+                    TaskKind::Clean => v(&["clean"]),
+                },
+            ),
             ToolKind::Npm => {
-                if cfg!(windows) {
-                    "npm.cmd"
-                } else {
-                    "npm"
-                }
+                let scripts = npm_scripts(self.dir());
+                let has = |n: &str| scripts.iter().any(|s| s == n);
+                let script = match task {
+                    TaskKind::Build => has("build").then_some("build"),
+                    TaskKind::Test => has("test").then_some("test"),
+                    // Vite / Next / React: `dev`; Create React App and plain Node: `start`.
+                    TaskKind::Run => ["dev", "start", "serve"].into_iter().find(|n| has(n)),
+                    TaskKind::Clean => None,
+                }?;
+                (shim(node_pm(self.dir())), v(&["run", script]))
+            }
+            ToolKind::Go => (
+                "go".to_string(),
+                match task {
+                    TaskKind::Build => v(&["build", "./..."]),
+                    TaskKind::Test => v(&["test", "./..."]),
+                    TaskKind::Run => v(&["run", "."]),
+                    TaskKind::Clean => v(&["clean"]),
+                },
+            ),
+            ToolKind::Python => (
+                python_exe(self.dir()),
+                match task {
+                    TaskKind::Test => v(&["-m", "pytest"]),
+                    TaskKind::Run => match python_entry(self.dir())? {
+                        "manage.py" => v(&["manage.py", "runserver"]),
+                        entry => v(&[entry]),
+                    },
+                    TaskKind::Build | TaskKind::Clean => return None,
+                },
+            ),
+            ToolKind::Maven => (
+                shim("mvn"),
+                match task {
+                    TaskKind::Build => v(&["-q", "compile"]),
+                    TaskKind::Test => v(&["test"]),
+                    TaskKind::Clean => v(&["clean"]),
+                    TaskKind::Run => return None,
+                },
+            ),
+            ToolKind::Gradle => {
+                let wrapper = self.dir().join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+                let program = if wrapper.is_file() { wrapper.to_string_lossy().into_owned() } else { shim("gradle") };
+                let task = match task {
+                    TaskKind::Build => "build",
+                    TaskKind::Test => "test",
+                    TaskKind::Run => "run",
+                    TaskKind::Clean => "clean",
+                };
+                (program, v(&[task, "--console=plain"]))
             }
         };
-        Some((program.to_string(), args.into_iter().map(str::to_string).collect()))
+        Some((program, args))
     }
 
-    /// The command as one line for a terminal (for Run), starting in the right folder.
-    pub fn terminal_line(&self, task: TaskKind) -> Option<String> {
-        let (program, args) = self.command(task)?;
+    /// What Run does for this project (`None`: nothing to run).
+    pub fn run_plan(&self) -> Option<RunPlan> {
+        let (program, args) = self.command(TaskKind::Run)?;
         let program = program.trim_end_matches(".cmd").to_string();
-        let quoted: Vec<String> = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect();
-        let dir = self.dir().to_string_lossy().into_owned();
-        Some(format!("cd \"{dir}\"; {program} {}", quoted.join(" ")))
+        let label = match self.kind {
+            ToolKind::Npm => format!("{program} {}", args.join(" ")),
+            ToolKind::Python => format!("Run {}", args.first().cloned().unwrap_or_default()),
+            _ => format!("Run the project ({})", Path::new(&program).file_stem().map_or(program.clone(), |s| s.to_string_lossy().into_owned())),
+        };
+        Some(RunPlan::Terminal { dir: self.dir().to_path_buf(), steps: vec![Step::new(program, args)], label })
     }
 }
 
@@ -125,13 +217,22 @@ pub fn detect(root: &Path) -> Option<Tool> {
             return Some(Tool { kind: ToolKind::Dotnet, target: proj.clone() });
         }
         let named = |n: &str| files.iter().any(|p| p.file_name().is_some_and(|f| f == n));
-        if named("Cargo.toml") {
-            return Some(Tool { kind: ToolKind::Cargo, target: dir.to_path_buf() });
-        }
-        if named("package.json") {
-            return Some(Tool { kind: ToolKind::Npm, target: dir.to_path_buf() });
-        }
-        None
+        let kind = if named("Cargo.toml") {
+            ToolKind::Cargo
+        } else if named("package.json") {
+            ToolKind::Npm
+        } else if named("go.mod") {
+            ToolKind::Go
+        } else if named("pom.xml") {
+            ToolKind::Maven
+        } else if named("build.gradle") || named("build.gradle.kts") {
+            ToolKind::Gradle
+        } else if ["pyproject.toml", "requirements.txt", "setup.py", "Pipfile", "manage.py"].iter().any(|n| named(n)) {
+            ToolKind::Python
+        } else {
+            return None;
+        };
+        Some(Tool { kind, target: dir.to_path_buf() })
     }
     if let Some(t) = in_dir(root) {
         return Some(t);
@@ -144,6 +245,173 @@ pub fn detect(root: &Path) -> Option<Tool> {
         .collect();
     dirs.sort();
     dirs.iter().find_map(|d| in_dir(d))
+}
+
+/// The shell of the terminal a run line is typed into.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    PowerShell,
+    Cmd,
+    Posix,
+}
+
+impl Shell {
+    pub fn of(program: &str) -> Self {
+        let name = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        match name.as_str() {
+            "pwsh" | "powershell" => Shell::PowerShell,
+            "cmd" => Shell::Cmd,
+            _ => Shell::Posix,
+        }
+    }
+
+    fn quote(self, s: &str) -> String {
+        let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./\\:=+,@".contains(c));
+        if plain { s.to_string() } else if self == Shell::PowerShell { format!("'{}'", s.replace('\'', "''")) } else { format!("\"{s}\"") }
+    }
+
+    /// Runs the second command only if the first one succeeded.
+    fn and(self) -> &'static str {
+        if self == Shell::PowerShell { "; if ($?) { " } else { " && " }
+    }
+}
+
+/// One command of a run line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The program was just built in the folder (`.\app.exe`).
+    pub local: bool,
+}
+
+impl Step {
+    fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self { program: program.into(), args, local: false }
+    }
+
+    fn line(&self, shell: Shell) -> String {
+        let program = if self.local {
+            match shell {
+                Shell::PowerShell | Shell::Cmd => format!(".\\{}", self.program),
+                Shell::Posix => format!("./{}", self.program),
+            }
+        } else {
+            self.program.clone()
+        };
+        let mut out = shell.quote(&program);
+        // PowerShell runs a quoted program only with `&`.
+        if shell == Shell::PowerShell && (out.starts_with('\'') || self.local) {
+            out = format!("& {out}");
+        }
+        for a in &self.args {
+            out.push(' ');
+            out.push_str(&shell.quote(a));
+        }
+        out
+    }
+}
+
+/// What the ▶ button does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunPlan {
+    /// Commands typed into a new terminal, the next one only if the one before succeeded.
+    Terminal { dir: PathBuf, steps: Vec<Step>, label: String },
+    /// A web page opened in the browser.
+    Browser { path: PathBuf, label: String },
+}
+
+impl RunPlan {
+    /// For the tooltip.
+    pub fn label(&self) -> &str {
+        match self {
+            RunPlan::Terminal { label, .. } | RunPlan::Browser { label, .. } => label,
+        }
+    }
+
+    /// The line to type into a terminal.
+    pub fn terminal_line(&self, shell: Shell) -> Option<String> {
+        let RunPlan::Terminal { dir, steps, .. } = self else { return None };
+        let cd = match shell {
+            Shell::Cmd => format!("cd /d {}", shell.quote(&dir.to_string_lossy())),
+            _ => format!("cd {}", shell.quote(&dir.to_string_lossy())),
+        };
+        let mut line = cd;
+        let mut close = 0;
+        for (i, step) in steps.iter().enumerate() {
+            if i == 0 {
+                line.push_str(if shell == Shell::PowerShell { "; " } else { " && " });
+            } else {
+                line.push_str(shell.and());
+                close += usize::from(shell == Shell::PowerShell);
+            }
+            line.push_str(&step.line(shell));
+        }
+        line.push_str(&" }".repeat(close));
+        Some(line)
+    }
+}
+
+fn on_path<'a>(names: &[&'a str]) -> Option<&'a str> {
+    let path = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let found = names.iter().find(|n| {
+        let exe = if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+        dirs.iter().any(|d| d.join(&exe).is_file())
+    })?;
+    Some(*found)
+}
+
+/// Runs a single file by its language (`None`: not a file to run on its own).
+pub fn file_plan(file: &Path) -> Option<RunPlan> {
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    let dir = file.parent()?.to_path_buf();
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    let stem = file.file_stem()?.to_string_lossy().into_owned();
+    let label = format!("Run {name}");
+    let one = |program: String, args: Vec<String>| Some(RunPlan::Terminal { dir: dir.clone(), steps: vec![Step::new(program, args)], label: label.clone() });
+    match ext.as_str() {
+        "html" | "htm" => Some(RunPlan::Browser { path: file.to_path_buf(), label: format!("Open {name} in the browser") }),
+        "py" | "pyw" => one(python_exe(&dir), vec![name.clone()]),
+        "js" | "mjs" | "cjs" => one("node".into(), vec![name.clone()]),
+        "ts" | "mts" => one(shim("npx").trim_end_matches(".cmd").into(), vec!["tsx".into(), name.clone()]),
+        "go" => one("go".into(), vec!["run".into(), name.clone()]),
+        // Java 11+ runs a source file directly.
+        "java" => one("java".into(), vec![name.clone()]),
+        "php" => one("php".into(), vec![name.clone()]),
+        "rb" => one("ruby".into(), vec![name.clone()]),
+        "sh" | "bash" => one("bash".into(), vec![name.clone()]),
+        "ps1" => one("powershell".into(), vec!["-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), name.clone()]),
+        "bat" | "cmd" => one("cmd".into(), vec!["/c".into(), name.clone()]),
+        "c" | "cpp" | "cc" | "cxx" => {
+            let cpp = ext != "c";
+            let compiler = if cpp { on_path(&["g++", "clang++"]) } else { on_path(&["gcc", "clang"]) }.unwrap_or(if cpp { "g++" } else { "gcc" });
+            let exe = if cfg!(windows) { format!("{stem}.exe") } else { stem.clone() };
+            let compile = Step::new(compiler, vec![name.clone(), "-o".into(), exe.clone()]);
+            let run = Step { program: exe, args: Vec::new(), local: true };
+            Some(RunPlan::Terminal { dir, steps: vec![compile, run], label: format!("Compile and run {name}") })
+        }
+        _ => None,
+    }
+}
+
+/// What ▶ runs: a script file on its own (Python, PHP, shell …), a web page in the browser, the
+/// project of the folder, else the open file if it can run alone.
+pub fn run_plan(root: Option<&Path>, file: Option<&Path>) -> Option<RunPlan> {
+    let ext = file.and_then(|f| f.extension()).and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    let file_run = file.and_then(file_plan);
+    let project = root.and_then(detect);
+    let script = matches!(ext.as_str(), "py" | "pyw" | "php" | "rb" | "sh" | "bash" | "ps1" | "bat" | "cmd");
+    if script && file_run.is_some() {
+        return file_run;
+    }
+    // A web page in a Node project is served by its dev server.
+    let node = project.as_ref().is_some_and(|p| p.kind == ToolKind::Npm);
+    if matches!(ext.as_str(), "html" | "htm") && !node {
+        return file_run;
+    }
+    project.and_then(|p| p.run_plan()).or(file_run)
 }
 
 /// What the background task reports.
@@ -345,10 +613,40 @@ mod tests {
         let (p, a) = t.command(TaskKind::Build).unwrap();
         assert_eq!(p, "dotnet");
         assert_eq!(a[0], "build");
-        assert!(t.terminal_line(TaskKind::Run).unwrap().contains("dotnet run --project"));
+        let line = t.run_plan().unwrap().terminal_line(Shell::PowerShell).unwrap();
+        assert!(line.contains("dotnet run --project"), "{line}");
         std::fs::write(base.join("Cargo.toml"), "").unwrap();
         assert_eq!(detect(&base).unwrap().kind, ToolKind::Cargo);
         assert!(Tool { kind: ToolKind::Npm, target: base.clone() }.command(TaskKind::Clean).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_plans_by_project_and_file() {
+        let base = std::env::temp_dir().join(format!("wyven-run-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        // Nothing to run: no project, a text file.
+        assert!(run_plan(Some(&base), Some(&base.join("notes.txt"))).is_none());
+        assert!(run_plan(Some(&base), None).is_none());
+        // A Python script runs on its own.
+        let py = run_plan(Some(&base), Some(&base.join("hello world.py"))).unwrap();
+        let line = py.terminal_line(Shell::PowerShell).unwrap();
+        assert!(line.ends_with("'hello world.py'"), "{line}");
+        // A web page opens in the browser.
+        assert!(matches!(run_plan(Some(&base), Some(&base.join("index.html"))), Some(RunPlan::Browser { .. })));
+        // C: compile, then run if that worked.
+        let c = file_plan(&base.join("main.c")).unwrap();
+        assert!(c.terminal_line(Shell::PowerShell).unwrap().contains("; if ($?) { & .\\main"));
+        assert!(c.terminal_line(Shell::Cmd).unwrap().contains(" && .\\main"));
+        // A Vite project: `npm run dev`, also with a web page open; no build script, no build.
+        std::fs::write(base.join("package.json"), r#"{"scripts":{"dev":"vite","lint":"eslint ."}}"#).unwrap();
+        let vite = run_plan(Some(&base), Some(&base.join("index.html"))).unwrap();
+        assert!(vite.terminal_line(Shell::Posix).unwrap().ends_with("npm run dev"));
+        assert!(detect(&base).unwrap().command(TaskKind::Build).is_none());
+        // No run script: nothing to run in the project, but a JS file still runs with node.
+        std::fs::write(base.join("package.json"), r#"{"scripts":{"build":"tsc"}}"#).unwrap();
+        assert!(run_plan(Some(&base), None).is_none());
+        assert!(run_plan(Some(&base), Some(&base.join("a.js"))).unwrap().terminal_line(Shell::Posix).unwrap().ends_with("node a.js"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

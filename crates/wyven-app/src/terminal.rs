@@ -114,7 +114,7 @@ pub struct TerminalPanel {
     label_names: Vec<String>,
     header_text: String,
     ui: FontMetrics,
-    shell: String,
+    pub shell: String,
     args: Vec<String>,
     cwd: PathBuf,
     area: Rect,
@@ -281,7 +281,11 @@ impl TerminalPanel {
     }
 
     fn header_h(&self) -> f32 {
-        (self.font.line_h * 1.2).round()
+        if self.show_header() { (self.font.line_h * 1.2).round() } else { (self.font.line_h * 0.4).round() }
+    }
+
+    fn show_header(&self) -> bool {
+        self.terms.get(self.active).is_some_and(|t| t.exited)
     }
 
     fn content(&self) -> Rect {
@@ -508,13 +512,8 @@ impl TerminalPanel {
                 })
                 .collect();
         }
-        let title = match self.terms.get(self.active) {
-            Some(t) if t.exited => "process exited – Enter restarts it".to_string(),
-            Some(t) if !t.title.is_empty() => t.title.clone(),
-            _ => self.shell.clone(),
-        };
-        let hint = if focused { "   (Alt → t closes · Ctrl+Shift+C/V copy/paste)" } else { "" };
-        let header = format!("{title}{hint}");
+        // The header only says something when it matters: the shell has ended.
+        let header = if self.show_header() { "process exited – Enter restarts it".to_string() } else { String::new() };
         if header != self.header_text || self.labels.is_empty() {
             self.header.set_text(&header, &attrs, Shaping::Advanced, None);
             self.header.shape_until_scroll(fs, false);

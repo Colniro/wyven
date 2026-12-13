@@ -65,6 +65,14 @@ pub enum Command {
     QuickInfo,
     Rename,
     QuickActions,
+    /// Ctrl+Shift+R: the refactorings offered at the cursor or selection.
+    Refactor,
+    /// Source actions of the file (organize imports, fix all …).
+    SourceAction,
+    ExtractFunction,
+    ExtractVariable,
+    /// Fixes everything the server can fix by itself in the file (`source.fixAll`).
+    FixAll,
     /// Strg+F / Strg+H: find (and replace) in the file.
     Find { replace: bool },
     /// F3 / Shift+F3.
@@ -222,6 +230,7 @@ impl Keymap {
                 ("h", true) => ProjectSearch { replace: true },
                 (" ", _) => TriggerCompletion,
                 (".", false) => QuickActions,
+                ("r", true) => Refactor,
                 _ => return None,
             },
             _ => return None,
